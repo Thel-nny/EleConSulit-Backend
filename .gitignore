@@ -7,4 +7,5 @@ uploads/
 firmware/src/secrets.h
 .venv/
 .env.*
-!.en.example
+!.env.example
+node_modules/

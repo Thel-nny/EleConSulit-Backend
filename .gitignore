@@ -5,3 +5,7 @@ __pycache__/
 uploads/
 .pio/
 firmware/src/secrets.h
+.venv/
+.env.*
+!.env.example
+node_modules/

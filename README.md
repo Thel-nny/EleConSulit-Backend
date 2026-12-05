@@ -102,6 +102,8 @@ Install these once:
 
 ## Getting Started (Docker, recommended)
 
+> **New to the team?** Follow the step-by-step guide in [docs/SETUP.md](docs/SETUP.md). It covers installing the tools, checking that everything works, and fixing common errors.
+
 Docker runs Postgres, the API, and Adminer (a database browser) with one command, so every team member has the same setup.
 
 ```powershell

@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     ocr_confidence_threshold: float = 60
     cdd_reference_temp_c: float = 24
     weather_offline: bool = False
+    # The latest accepted reading is "stale" after this long (device offline, or readings flagged).
+    reading_stale_after_minutes: int = 180
 
 
 @lru_cache

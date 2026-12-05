@@ -1,4 +1,36 @@
 # Import every model here so Alembic autogenerate can see it.
+from app.models.audit import AuditLog
+from app.models.billing import Bill, BillingPeriod, BillingPeriodStatus, BillStatus
+from app.models.device import Device
+from app.models.property import MeterType, Property, Room, Submeter, TenantAssignment
+from app.models.rate import UtilityRate
+from app.models.reading import (
+    Forecast,
+    ForecastStatus,
+    MeterReading,
+    ReadingSource,
+    ReadingStatus,
+)
 from app.models.user import Role, User
 
-__all__ = ["Role", "User"]
+__all__ = [
+    "AuditLog",
+    "Bill",
+    "BillStatus",
+    "BillingPeriod",
+    "BillingPeriodStatus",
+    "Device",
+    "Forecast",
+    "ForecastStatus",
+    "MeterReading",
+    "MeterType",
+    "Property",
+    "ReadingSource",
+    "ReadingStatus",
+    "Role",
+    "Room",
+    "Submeter",
+    "TenantAssignment",
+    "User",
+    "UtilityRate",
+]

@@ -1,0 +1,296 @@
+"""Criterion 4 (access control) and criterion 6 (summary contract)."""
+
+import uuid
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+
+import pytest
+from sqlalchemy.orm import Session
+
+from app.core.clock import get_now
+from app.main import app
+from app.models import (
+    Forecast,
+    ForecastStatus,
+    MeterReading,
+    MeterType,
+    Property,
+    ReadingSource,
+    ReadingStatus,
+    Role,
+    Room,
+    Submeter,
+    TenantAssignment,
+)
+from tests.conftest import auth_header, make_user
+
+# 10:00 on 5 Dec 2026 in Manila (UTC+8) == 02:00 UTC.
+NOW = datetime(2026, 12, 5, 2, 0, tzinfo=timezone.utc)
+TODAY = date(2026, 12, 5)
+MIDNIGHT_UTC = datetime(2026, 12, 4, 16, 0, tzinfo=timezone.utc)  # 00:00 Manila on 5 Dec
+
+
+@pytest.fixture(autouse=True)
+def frozen_clock():
+    app.dependency_overrides[get_now] = lambda: NOW
+    yield
+    app.dependency_overrides.pop(get_now, None)
+
+
+@dataclass
+class World:
+    room_a: Room
+    room_b: Room
+    submeter_a: Submeter
+
+
+def make_room(db: Session, landlord_id: uuid.UUID, name: str, with_submeter: bool = True) -> Room:
+    prop = Property(landlord_id=landlord_id, name=f"{name} Boarding House", address="Iloilo City")
+    room = Room(property=prop, name=name)
+    db.add_all([prop, room])
+    if with_submeter:
+        db.add(
+            Submeter(
+                room=room,
+                meter_type=MeterType.DIGITAL_WHEEL,
+                num_digits=5,
+                decimal_places=1,
+                max_load_kw=Decimal("3.00"),
+                initial_reading_kwh=Decimal("1000.000"),
+                initial_reading_date=date(2026, 11, 1),
+            )
+        )
+    db.commit()
+    return room
+
+
+@pytest.fixture
+def world(db: Session) -> World:
+    landlord_a = make_user(db, "landlord.a@test.local", Role.LANDLORD)
+    landlord_b = make_user(db, "landlord.b@test.local", Role.LANDLORD)
+    tenant_a = make_user(db, "tenant.a@test.local", Role.TENANT)
+    tenant_b = make_user(db, "tenant.b@test.local", Role.TENANT)
+    former = make_user(db, "former@test.local", Role.TENANT)
+    future = make_user(db, "future@test.local", Role.TENANT)
+    make_user(db, "admin@test.local", Role.ADMIN)
+
+    room_a = make_room(db, landlord_a.user_id, "A1")
+    room_b = make_room(db, landlord_b.user_id, "B1")
+    db.add_all(
+        [
+            TenantAssignment(tenant_id=tenant_a.user_id, room_id=room_a.room_id, start_date=date(2026, 11, 1)),
+            TenantAssignment(tenant_id=tenant_b.user_id, room_id=room_b.room_id, start_date=date(2026, 11, 1)),
+            TenantAssignment(
+                tenant_id=former.user_id,
+                room_id=room_a.room_id,
+                start_date=date(2026, 6, 1),
+                end_date=date(2026, 10, 31),
+            ),
+            TenantAssignment(tenant_id=future.user_id, room_id=room_a.room_id, start_date=date(2027, 1, 1)),
+        ]
+    )
+    db.commit()
+    return World(room_a=room_a, room_b=room_b, submeter_a=room_a.submeter)
+
+
+def summary(client, email: str, room: Room):
+    return client.get(f"/v1/units/{room.room_id}/summary", headers=auth_header(client, email))
+
+
+def add_reading(db, submeter, kwh, at, status=ReadingStatus.ACCEPTED):
+    db.add(
+        MeterReading(
+            submeter_id=submeter.submeter_id,
+            source=ReadingSource.DEVICE,
+            reading_kwh=None if kwh is None else Decimal(kwh),
+            status=status,
+            captured_at=at,
+        )
+    )
+    db.commit()
+
+
+# ---------------------------------------------------------------- criterion 4
+
+
+@pytest.mark.parametrize(
+    "email, room_attr, expected",
+    [
+        ("landlord.a@test.local", "room_a", 200),  # own property
+        ("landlord.a@test.local", "room_b", 404),  # other landlord's property
+        ("tenant.a@test.local", "room_a", 200),  # active assignment
+        ("tenant.a@test.local", "room_b", 404),  # cross-tenant
+        ("tenant.b@test.local", "room_a", 404),  # cross-tenant
+        ("former@test.local", "room_a", 404),  # assignment ended
+        ("future@test.local", "room_a", 404),  # assignment not started
+        ("admin@test.local", "room_b", 200),  # admin sees all
+    ],
+)
+def test_unit_summary_access(client, world, email, room_attr, expected):
+    assert summary(client, email, getattr(world, room_attr)).status_code == expected
+
+
+def test_unknown_unit_and_foreign_unit_look_the_same(client, world):
+    foreign = summary(client, "tenant.a@test.local", world.room_b)
+    missing = client.get(
+        f"/v1/units/{uuid.uuid4()}/summary", headers=auth_header(client, "tenant.a@test.local")
+    )
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.json() == missing.json()
+
+
+def test_summary_requires_login(client, world):
+    assert client.get(f"/v1/units/{world.room_a.room_id}/summary").status_code == 401
+
+
+def test_unit_list_only_shows_own_units(client, world):
+    def ids(email):
+        res = client.get("/v1/units", headers=auth_header(client, email))
+        assert res.status_code == 200
+        return {u["id"] for u in res.json()}
+
+    a, b = str(world.room_a.room_id), str(world.room_b.room_id)
+    assert ids("landlord.a@test.local") == {a}
+    assert ids("tenant.b@test.local") == {b}
+    assert ids("former@test.local") == set()
+    assert ids("admin@test.local") == {a, b}
+
+
+@pytest.mark.parametrize(
+    "email, expected", [("tenant.a@test.local", 403), ("admin@test.local", 403)]
+)
+def test_properties_is_landlord_only(client, world, email, expected):
+    assert client.get("/v1/properties", headers=auth_header(client, email)).status_code == expected
+
+
+def test_landlord_sees_only_own_properties(client, world):
+    res = client.get("/v1/properties", headers=auth_header(client, "landlord.a@test.local"))
+    assert res.status_code == 200
+    assert [p["name"] for p in res.json()] == ["A1 Boarding House"]
+    assert res.json()[0]["room_count"] == 1
+
+
+# ---------------------------------------------------------------- criterion 6
+
+
+def test_no_readings_yet(client, world):
+    body = summary(client, "tenant.a@test.local", world.room_a).json()
+    assert body["reading_status"] == "none"
+    assert body["cumulative_kwh"] is None
+    assert body["consumption_today_kwh"] is None
+    assert body["reading_at"] is None
+    assert body["has_pending_review"] is False
+    assert body["forecast"] == {
+        "status": "insufficient_data",
+        "mean_php": None,
+        "lower_php": None,
+        "upper_php": None,
+        "period_end": None,
+    }
+
+
+def test_fresh_reading_with_today_consumption(client, db, world):
+    add_reading(db, world.submeter_a, "1200.5", MIDNIGHT_UTC - timedelta(hours=1))  # yesterday
+    add_reading(db, world.submeter_a, "1203.75", NOW - timedelta(minutes=30))  # today
+
+    body = summary(client, "tenant.a@test.local", world.room_a).json()
+    assert body["reading_status"] == "fresh"
+    assert body["cumulative_kwh"] == "1203.750"  # decimal as string, 3 places
+    assert body["consumption_today_kwh"] == "3.250"
+    assert body["reading_at"] == "2026-12-05T01:30:00Z"  # ISO, UTC
+
+
+def test_stale_reading_has_no_today_consumption(client, db, world):
+    add_reading(db, world.submeter_a, "1200.0", NOW - timedelta(days=2))
+
+    body = summary(client, "tenant.a@test.local", world.room_a).json()
+    assert body["reading_status"] == "stale"
+    assert body["cumulative_kwh"] == "1200.000"  # last valid reading still shown
+    assert body["consumption_today_kwh"] is None
+
+
+def test_reading_just_past_the_stale_limit(client, db, world):
+    add_reading(db, world.submeter_a, "1200.0", NOW - timedelta(minutes=181))
+    assert summary(client, "tenant.a@test.local", world.room_a).json()["reading_status"] == "stale"
+
+
+def test_first_reading_today_uses_initial_reading(client, db, world):
+    add_reading(db, world.submeter_a, "1004.0", NOW - timedelta(minutes=5))
+    body = summary(client, "tenant.a@test.local", world.room_a).json()
+    assert body["consumption_today_kwh"] == "4.000"  # 1004 - initial 1000
+
+
+def test_flagged_and_pending_readings_are_never_shown(client, db, world):
+    add_reading(db, world.submeter_a, "1200.0", NOW - timedelta(hours=1))
+    add_reading(db, world.submeter_a, "9999.0", NOW - timedelta(minutes=20), ReadingStatus.FLAGGED)
+    add_reading(db, world.submeter_a, None, NOW - timedelta(minutes=10), ReadingStatus.PENDING)
+
+    body = summary(client, "tenant.a@test.local", world.room_a).json()
+    assert body["cumulative_kwh"] == "1200.000"
+    assert body["has_pending_review"] is True
+
+
+def test_old_flagged_reading_does_not_count_as_pending(client, db, world):
+    add_reading(db, world.submeter_a, "1100.0", NOW - timedelta(hours=5), ReadingStatus.FLAGGED)
+    add_reading(db, world.submeter_a, "1200.0", NOW - timedelta(hours=1))
+    assert summary(client, "tenant.a@test.local", world.room_a).json()["has_pending_review"] is False
+
+
+def test_rejected_only_is_none(client, db, world):
+    add_reading(db, world.submeter_a, "5.0", NOW - timedelta(minutes=5), ReadingStatus.REJECTED)
+    body = summary(client, "tenant.a@test.local", world.room_a).json()
+    assert body["reading_status"] == "none"
+    assert body["has_pending_review"] is False
+
+
+def add_forecast(db, submeter, status, mean=None, low=None, high=None, period_end=date(2026, 12, 31)):
+    db.add(
+        Forecast(
+            submeter_id=submeter.submeter_id,
+            period_start=date(2026, 12, 1),
+            period_end=period_end,
+            status=status,
+            projected_cost_mean=mean,
+            projected_cost_low=low,
+            projected_cost_high=high,
+        )
+    )
+    db.commit()
+
+
+def test_ready_forecast_is_a_range_of_strings(client, db, world):
+    add_forecast(db, world.submeter_a, ForecastStatus.READY, Decimal("850.5"), Decimal("780"), Decimal("920.25"))
+    forecast = summary(client, "tenant.a@test.local", world.room_a).json()["forecast"]
+    assert forecast == {
+        "status": "ready",
+        "mean_php": "850.50",
+        "lower_php": "780.00",
+        "upper_php": "920.25",
+        "period_end": "2026-12-31",
+    }
+
+
+def test_insufficient_data_forecast_has_null_amounts(client, db, world):
+    add_forecast(db, world.submeter_a, ForecastStatus.INSUFFICIENT_DATA)
+    forecast = summary(client, "tenant.a@test.local", world.room_a).json()["forecast"]
+    assert forecast["status"] == "insufficient_data"
+    assert forecast["mean_php"] is forecast["lower_php"] is forecast["upper_php"] is None
+    assert forecast["period_end"] == "2026-12-31"
+
+
+def test_forecast_for_a_past_period_is_ignored(client, db, world):
+    add_forecast(
+        db, world.submeter_a, ForecastStatus.READY, Decimal(1), Decimal(1), Decimal(1),
+        period_end=date(2026, 11, 30),
+    )
+    forecast = summary(client, "tenant.a@test.local", world.room_a).json()["forecast"]
+    assert forecast["status"] == "insufficient_data"
+
+
+def test_room_without_submeter(client, db):
+    landlord = make_user(db, "solo@test.local", Role.LANDLORD)
+    room = make_room(db, landlord.user_id, "C1", with_submeter=False)
+    body = summary(client, "solo@test.local", room).json()
+    assert body["reading_status"] == "none"
+    assert body["forecast"]["status"] == "insufficient_data"

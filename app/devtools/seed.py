@@ -50,6 +50,8 @@ def _ensure(db: Session, email: str, first: str, last: str, role: Role, password
         first_name=first,
         last_name=last,
         role=role,
+        # Seeded accounts never receive a code email, so they start verified.
+        email_verified_at=get_now(),
     )
     db.add(user)
     db.flush()

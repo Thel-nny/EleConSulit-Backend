@@ -22,6 +22,8 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     first_name: Mapped[str] = mapped_column(String(100))
     last_name: Mapped[str] = mapped_column(String(100))
+    # None until the user enters the 6-digit code sent to their email.
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # native_enum=False: stored as VARCHAR + CHECK constraint, so adding a role later
     # is a normal migration instead of ALTER TYPE.
     role: Mapped[Role] = mapped_column(

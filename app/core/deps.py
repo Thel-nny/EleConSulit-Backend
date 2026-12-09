@@ -41,10 +41,24 @@ def get_current_user(
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
+def get_verified_user(user: CurrentUser) -> User:
+    """Like CurrentUser, but also requires a verified email (403 otherwise).
+
+    Use for every endpoint that returns real data. /v1/me and the verify-email
+    endpoints stay on CurrentUser, or an unverified user could never verify.
+    """
+    if user.email_verified_at is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Email not verified")
+    return user
+
+
+VerifiedUser = Annotated[User, Depends(get_verified_user)]
+
+
 def require_role(*roles: Role) -> Callable[[User], User]:
     """Use as a dependency: `user: User = Depends(require_role(Role.LANDLORD))`."""
 
-    def checker(user: CurrentUser) -> User:
+    def checker(user: VerifiedUser) -> User:
         if user.role not in roles:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
         return user

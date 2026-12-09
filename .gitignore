@@ -9,3 +9,5 @@ firmware/src/secrets.h
 .env.*
 !.env.example
 node_modules/
+# Test QR made by app.devtools.make_room_qr
+dev-*.png

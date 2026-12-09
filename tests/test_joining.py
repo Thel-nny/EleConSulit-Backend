@@ -167,6 +167,43 @@ def test_register_cannot_choose_a_role(client, db, landlord, clock, outbox):
     assert client.get("/v1/me", headers=bearer(token)).json()["role"] == "TENANT"
 
 
+# ---- Landlord sign-up -------------------------------------------------------------------
+
+
+def register_landlord(client, email="maria@test.local", **overrides):
+    body = {
+        "first_name": "Maria",
+        "last_name": "Santos",
+        "email": email,
+        "password": "long-enough-pw",
+        "accepted_terms": True,
+        **overrides,
+    }
+    return client.post("/v1/auth/register-landlord", json=body)
+
+
+def test_landlord_signup_is_unverified_until_the_code_is_entered(client, clock, outbox):
+    res = register_landlord(client, role="ADMIN")  # a role in the body is ignored
+    assert res.status_code == 201
+    h = bearer(res.json()["access_token"])
+
+    me = client.get("/v1/me", headers=h).json()
+    assert me["role"] == "LANDLORD" and me["email_verified"] is False
+    assert client.get("/v1/join-requests", headers=h).status_code == 403
+
+    res = client.post("/v1/auth/verify-email", json={"code": last_code(outbox)}, headers=h)
+    assert res.status_code == 204
+    assert client.get("/v1/me", headers=h).json()["email_verified"] is True
+    assert client.get("/v1/join-requests", headers=h).status_code == 200
+
+
+def test_landlord_signup_needs_terms_and_a_new_email(client, clock, outbox):
+    assert register_landlord(client, accepted_terms=False).status_code == 422
+    assert register_landlord(client, password="short").status_code == 422
+    assert register_landlord(client).status_code == 201
+    assert register_landlord(client, email=" MARIA@test.local").status_code == 409
+
+
 # ---- Email codes ------------------------------------------------------------------------
 
 

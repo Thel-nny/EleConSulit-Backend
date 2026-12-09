@@ -45,3 +45,22 @@ class PropertyOut(BaseModel):
     name: str
     address: str
     room_count: int
+
+
+class ReadingOut(BaseModel):
+    id: uuid.UUID
+    captured_at: datetime
+    reading_kwh: Decimal | None
+    # Tenants only ever get ACCEPTED readings. Landlords and admins also see the rest
+    # (PENDING, FLAGGED, REJECTED) for review.
+    status: str
+    source: str
+
+
+class ReadingsPage(BaseModel):
+    unit_id: uuid.UUID
+    # The dates actually returned (Manila calendar days, inclusive). They can be narrower
+    # than asked: a tenant never gets readings from before their tenancy started.
+    from_date: date
+    to_date: date
+    readings: list[ReadingOut]

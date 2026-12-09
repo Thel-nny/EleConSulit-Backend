@@ -1,12 +1,16 @@
-"""Builds GET /v1/units/{id}/summary: latest accepted reading, today's use, forecast range."""
+"""Builds GET /v1/units/{id}/summary: latest accepted reading, today's use, forecast range.
 
-from datetime import datetime, timedelta
+For a tenant, `since` is the first day of their tenancy: readings and forecasts from
+before it (the previous occupant's) are left out.
+"""
+
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
-from app.core.clock import as_utc, manila_day_start, manila_today
+from app.core.clock import MANILA, as_utc, manila_day_start, manila_today
 from app.core.config import settings
 from app.models import Forecast, ForecastStatus, MeterReading, ReadingStatus, Room, Submeter
 from app.schemas.units import ForecastOut, UnitSummary
@@ -27,7 +31,9 @@ def _php(value: Decimal | None) -> Decimal | None:
     return None if value is None else Decimal(value).quantize(PHP)
 
 
-def _latest_accepted(db: Session, submeter_id, before: datetime | None = None) -> MeterReading | None:
+def _latest_accepted(
+    db: Session, submeter_id, before: datetime | None = None, since: datetime | None = None
+) -> MeterReading | None:
     stmt = select(MeterReading).where(
         MeterReading.submeter_id == submeter_id,
         MeterReading.status == ReadingStatus.ACCEPTED,
@@ -35,10 +41,12 @@ def _latest_accepted(db: Session, submeter_id, before: datetime | None = None) -
     )
     if before is not None:
         stmt = stmt.where(MeterReading.captured_at < before)
+    if since is not None:
+        stmt = stmt.where(MeterReading.captured_at >= since)
     return db.scalar(stmt.order_by(MeterReading.captured_at.desc()).limit(1))
 
 
-def _forecast(db: Session, submeter: Submeter, now: datetime) -> ForecastOut:
+def _forecast(db: Session, submeter: Submeter, now: datetime, since: date | None = None) -> ForecastOut:
     row = db.scalar(
         select(Forecast)
         .where(Forecast.submeter_id == submeter.submeter_id, Forecast.period_end >= manila_today(now))
@@ -47,6 +55,9 @@ def _forecast(db: Session, submeter: Submeter, now: datetime) -> ForecastOut:
     )
     if row is None:
         return INSUFFICIENT
+    if since is not None and row.period_start < since:
+        # Projected partly from the previous occupant's use: not this tenant's to see.
+        return INSUFFICIENT.model_copy(update={"period_end": row.period_end})
     amounts = (row.projected_cost_mean, row.projected_cost_low, row.projected_cost_high)
     if row.status != ForecastStatus.READY or any(a is None for a in amounts):
         return INSUFFICIENT.model_copy(update={"period_end": row.period_end})
@@ -59,8 +70,14 @@ def _forecast(db: Session, submeter: Submeter, now: datetime) -> ForecastOut:
     )
 
 
-def build_summary(db: Session, room: Room, now: datetime) -> UnitSummary:
+def manila_day_start_of(day: date) -> datetime:
+    """00:00 Manila on `day`, in UTC."""
+    return datetime.combine(day, datetime.min.time(), MANILA).astimezone(timezone.utc)
+
+
+def build_summary(db: Session, room: Room, now: datetime, since: date | None = None) -> UnitSummary:
     submeter = room.submeter
+    since_at = manila_day_start_of(since) if since is not None else None
     if submeter is None:  # room registered but no submeter set up yet
         return UnitSummary(
             unit_id=room.room_id,
@@ -72,7 +89,7 @@ def build_summary(db: Session, room: Room, now: datetime) -> UnitSummary:
             forecast=INSUFFICIENT,
         )
 
-    latest = _latest_accepted(db, submeter.submeter_id)
+    latest = _latest_accepted(db, submeter.submeter_id, since=since_at)
 
     # Is a newer reading waiting for review? (The app shows "being checked".)
     pending = select(MeterReading.reading_id).where(
@@ -81,6 +98,8 @@ def build_summary(db: Session, room: Room, now: datetime) -> UnitSummary:
     )
     if latest is not None:
         pending = pending.where(MeterReading.captured_at > latest.captured_at)
+    elif since_at is not None:
+        pending = pending.where(MeterReading.captured_at >= since_at)
     has_pending_review = bool(db.scalar(select(exists(pending))))
 
     if latest is None:
@@ -91,7 +110,7 @@ def build_summary(db: Session, room: Room, now: datetime) -> UnitSummary:
             reading_at=None,
             reading_status="none",
             has_pending_review=has_pending_review,
-            forecast=_forecast(db, submeter, now),
+            forecast=_forecast(db, submeter, now, since),
         )
 
     reading_at = as_utc(latest.captured_at)
@@ -116,5 +135,5 @@ def build_summary(db: Session, room: Room, now: datetime) -> UnitSummary:
         reading_at=reading_at,
         reading_status=reading_status,
         has_pending_review=has_pending_review,
-        forecast=_forecast(db, submeter, now),
+        forecast=_forecast(db, submeter, now, since),
     )

@@ -197,3 +197,79 @@ def test_sms_reset_does_not_verify_the_email(client, db, clock, texts):
 )
 def test_recovery_needs_exactly_one_contact(client, body):
     assert client.post("/v1/auth/forgot-password", json=body).status_code == 422
+
+
+# ---- Recovery mobile given at sign-up ----------------------------------------------------
+
+
+def sign_up(client, email="maria@test.local", **extra):
+    body = {
+        "first_name": "Maria",
+        "last_name": "Santos",
+        "email": email,
+        "password": PASSWORD,
+        "accepted_terms": True,
+        **extra,
+    }
+    return client.post("/v1/auth/register-landlord", json=body)
+
+
+def verify_email(client, headers, emails):
+    code = code_in(emails[-1][2])
+    assert client.post("/v1/auth/verify-email", json={"code": code}, headers=headers).status_code == 204
+
+
+def test_mobile_at_sign_up_is_texted_and_saved_after_its_code(client, clock, texts, emails):
+    r = sign_up(client, mobile="0917 123 4567")
+    assert r.status_code == 201
+    headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    assert texts[0][0] == MOBILE
+
+    me = client.get("/v1/me", headers=headers).json()
+    assert me["mobile"] is None and me["mobile_pending"] == MOBILE
+
+    verify_email(client, headers, emails)  # the email comes first
+    code = code_in(texts[0][1])
+    assert client.post("/v1/me/mobile/verify", json={"code": code}, headers=headers).status_code == 204
+    me = client.get("/v1/me", headers=headers).json()
+    assert me["mobile"] == MOBILE and me["mobile_pending"] is None
+
+
+def test_mobile_at_sign_up_is_optional(client, clock, texts, emails):
+    for i, extra in enumerate([{}, {"mobile": ""}, {"mobile": None}]):
+        r = sign_up(client, email=f"m{i}@test.local", **extra)
+        assert r.status_code == 201
+        me = client.get("/v1/me", headers={"Authorization": f"Bearer {r.json()['access_token']}"}).json()
+        assert me["mobile"] is None and me["mobile_pending"] is None
+    assert texts == []
+
+
+def test_skip_cancels_the_pending_number(client, clock, texts, emails):
+    r = sign_up(client, mobile=MOBILE)
+    headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    verify_email(client, headers, emails)
+    assert client.delete("/v1/me/mobile", headers=headers).status_code == 204
+    assert client.get("/v1/me", headers=headers).json()["mobile_pending"] is None
+
+
+def test_sign_up_refuses_a_non_philippine_number(client, clock, texts):
+    r = sign_up(client, mobile="+1 917 123 4567")
+    assert r.status_code == 422
+    assert "Philippine" in str(r.json()["detail"])
+    assert login(client, "maria@test.local").status_code == 401  # no account made
+    assert texts == []
+
+
+def test_sign_up_refuses_a_number_another_account_has(client, user, clock, texts):
+    add_mobile(client, auth_header(client, EMAIL), texts)
+    r = sign_up(client, mobile=MOBILE)
+    assert r.status_code == 409 and r.json()["detail"] == "This number is already used by another account"
+    assert login(client, "maria@test.local").status_code == 401  # no account made
+
+
+def test_one_number_is_texted_at_most_5_times_a_day_across_accounts(client, clock, texts):
+    for i in range(5):
+        assert sign_up(client, email=f"m{i}@test.local", mobile=MOBILE).status_code == 201
+    r = sign_up(client, email="m5@test.local", mobile=MOBILE)
+    assert r.status_code == 429
+    assert len(texts) == 5

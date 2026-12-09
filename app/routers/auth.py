@@ -22,7 +22,9 @@ from app.schemas.auth import (
 )
 from app.services.accounts import (
     MAX_MOBILE_CODES_PER_DAY,
+    MAX_TEXTS_PER_NUMBER_PER_DAY,
     CodeCheck,
+    cancel_mobile_codes,
     check_email_code,
     check_mobile_code,
     check_reset_code,
@@ -35,10 +37,12 @@ from app.services.accounts import (
     mobile_wait,
     normalize_email,
     password_reset_email,
+    pending_mobile,
     password_reset_sms,
     resend_wait,
     reset_wait,
     set_new_password,
+    texts_to_number_today,
     verification_email,
 )
 from app.services.joining import find_room_by_join_code, invalid_code, request_to_join
@@ -108,6 +112,8 @@ def register_tenant(
     room = find_room_by_join_code(db, body.join_code)
     if room is None:
         raise invalid_code()
+    if body.mobile is not None:
+        _check_number_can_be_texted(db, body.mobile, now)
 
     user = create_account(
         db,
@@ -119,9 +125,12 @@ def register_tenant(
     )
     request_to_join(db, user.user_id, room, now)
     code = issue_email_code(db, user, now)
+    mobile_code = issue_mobile_code(db, user, body.mobile, now) if body.mobile else None
     db.commit()
 
     background.add_task(mailer.send_email, *verification_email(user, code))
+    if body.mobile and mobile_code:
+        background.add_task(sms.send_sms, *mobile_verification_sms(body.mobile, mobile_code))
     return TokenResponse(access_token=create_access_token(user.user_id))
 
 
@@ -141,6 +150,9 @@ def register_landlord(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "Please accept the Terms of Service and Privacy Policy",
         )
+    if body.mobile is not None:
+        _check_number_can_be_texted(db, body.mobile, now)
+
     user = create_account(
         db,
         first_name=body.first_name,
@@ -150,9 +162,12 @@ def register_landlord(
         role=Role.LANDLORD,  # set here, never taken from the request
     )
     code = issue_email_code(db, user, now)
+    mobile_code = issue_mobile_code(db, user, body.mobile, now) if body.mobile else None
     db.commit()
 
     background.add_task(mailer.send_email, *verification_email(user, code))
+    if body.mobile and mobile_code:
+        background.add_task(sms.send_sms, *mobile_verification_sms(body.mobile, mobile_code))
     return TokenResponse(access_token=create_access_token(user.user_id))
 
 
@@ -245,7 +260,7 @@ def reset_password(body: ResetPasswordRequest, db: DbSession, now: Now) -> Token
 
 
 @router.get("/me", response_model=MeResponse)
-def me(user: CurrentUser) -> MeResponse:
+def me(user: CurrentUser, db: DbSession, now: Now) -> MeResponse:
     """CurrentUser, not VerifiedUser: the app needs email_verified to pick the screen."""
     return MeResponse(
         id=user.user_id,
@@ -254,10 +269,23 @@ def me(user: CurrentUser) -> MeResponse:
         role=user.role,
         email_verified=user.email_verified_at is not None,
         mobile=user.mobile,
+        mobile_pending=pending_mobile(db, user, now),
     )
 
 
 MOBILE_TAKEN = "This number is already used by another account"
+
+
+def _check_number_can_be_texted(db: DbSession, mobile: str, now) -> None:
+    """409 if another account has the number; 429 if it was texted too often today."""
+    if db.scalar(select(User.user_id).where(User.mobile == mobile)) is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, MOBILE_TAKEN)
+    if texts_to_number_today(db, mobile, now) >= MAX_TEXTS_PER_NUMBER_PER_DAY:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "This number got too many codes today. Please try again tomorrow",
+            headers={"Retry-After": str(24 * 60 * 60)},
+        )
 
 
 @router.post("/me/mobile", status_code=status.HTTP_204_NO_CONTENT)
@@ -271,8 +299,7 @@ def add_mobile(
     """
     if body.mobile == user.mobile:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
-    if db.scalar(select(User.user_id).where(User.mobile == body.mobile)) is not None:
-        raise HTTPException(status.HTTP_409_CONFLICT, MOBILE_TAKEN)
+    _check_number_can_be_texted(db, body.mobile, now)
 
     wait = mobile_wait(db, user, now)
     if wait > 0:
@@ -312,8 +339,10 @@ def verify_mobile(body: VerifyCodeRequest, user: VerifiedUser, db: DbSession, no
 
 
 @router.delete("/me/mobile", status_code=status.HTTP_204_NO_CONTENT)
-def remove_mobile(user: VerifiedUser, db: DbSession) -> Response:
-    """Stops password recovery by SMS for this account."""
+def remove_mobile(user: VerifiedUser, db: DbSession, now: Now) -> Response:
+    """Stops password recovery by SMS for this account, and cancels a number still waiting
+    for its code (e.g. "Skip for now" after sign-up)."""
+    cancel_mobile_codes(db, user, now)
     user.mobile = None
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -266,6 +266,41 @@ def mobile_codes_today(db: Session, user: User, now: datetime) -> int:
     ) or 0
 
 
+MAX_TEXTS_PER_NUMBER_PER_DAY = 5
+
+
+def texts_to_number_today(db: Session, mobile: str, now: datetime) -> int:
+    """Codes texted to this number by ANY account in the last day (stops SMS bombing)."""
+    return db.scalar(
+        select(func.count())
+        .select_from(MobileVerification)
+        .where(MobileVerification.mobile == mobile, MobileVerification.created_at > now - timedelta(days=1))
+    ) or 0
+
+
+def pending_mobile(db: Session, user: User, now: datetime) -> str | None:
+    """The number of the user's newest unused code from the last day, if any (its code
+    may have expired: the app then offers "Resend code")."""
+    return db.scalar(
+        select(MobileVerification.mobile)
+        .where(
+            MobileVerification.user_id == user.user_id,
+            MobileVerification.used_at.is_(None),
+            MobileVerification.created_at > now - timedelta(days=1),
+        )
+        .order_by(MobileVerification.created_at.desc())
+        .limit(1)
+    )
+
+
+def cancel_mobile_codes(db: Session, user: User, now: datetime) -> None:
+    db.execute(
+        update(MobileVerification)
+        .where(MobileVerification.user_id == user.user_id, MobileVerification.used_at.is_(None))
+        .values(used_at=now)
+    )
+
+
 def check_mobile_code(db: Session, user: User, code: str, now: datetime) -> tuple[CodeCheck, str | None]:
     """Checks the texted code. Returns the number it was sent to when the code is right
     (the caller saves it to users.mobile after checking no one else has it)."""

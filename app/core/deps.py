@@ -5,7 +5,8 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-from app.core.security import decode_access_token
+from app.core.clock import as_utc
+from app.core.security import decode_access_token, issued_before
 from app.db import get_db
 from app.models import Role, User
 
@@ -28,12 +29,16 @@ def get_current_user(
 ) -> User:
     if credentials is None:
         raise _unauthorized()
-    user_id = decode_access_token(credentials.credentials)
-    if user_id is None:
+    claims = decode_access_token(credentials.credentials)
+    if claims is None:
         raise _unauthorized()
     # The role is always read from the database, never from the token or the app.
-    user = db.get(User, user_id)
+    user = db.get(User, claims.user_id)
     if user is None or not user.is_active:
+        raise _unauthorized()
+    # A password reset signs the account out everywhere: older tokens stop working.
+    changed = user.password_changed_at
+    if changed is not None and issued_before(claims, as_utc(changed)):
         raise _unauthorized()
     return user
 

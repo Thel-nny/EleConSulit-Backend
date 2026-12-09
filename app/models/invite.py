@@ -1,4 +1,4 @@
-"""Sign-up records: email verification codes and tenant requests to join a room."""
+"""Emailed or texted 6-digit codes (sign-up, password reset, recovery mobile) and tenant requests to join a room."""
 
 import enum
 import uuid
@@ -12,12 +12,10 @@ from app.models.property import Room
 from app.models.user import User
 
 
-class EmailVerification(Base):
-    """A 6-digit code emailed to a user. Valid for 15 minutes and 5 tries."""
+class EmailCodeColumns:
+    """Columns shared by every table of 6-digit codes sent by email or SMS
+    (see services/accounts.py). Valid for 15 minutes and 5 tries."""
 
-    __tablename__ = "email_verifications"
-
-    verification_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.user_id", ondelete="CASCADE"), index=True
     )
@@ -28,6 +26,33 @@ class EmailVerification(Base):
     # Set when the code is used, or when a newer code replaces it.
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class EmailVerification(EmailCodeColumns, Base):
+    """Code sent at sign-up to prove the email address is real."""
+
+    __tablename__ = "email_verifications"
+
+    verification_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+
+
+class PasswordReset(EmailCodeColumns, Base):
+    """Code sent from "Forgot password?". A separate table from EmailVerification so
+    asking for one kind of code never cancels a pending code of the other kind."""
+
+    __tablename__ = "password_resets"
+
+    reset_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+
+
+class MobileVerification(EmailCodeColumns, Base):
+    """Code texted to a mobile number the user wants for password recovery. The number
+    is copied to users.mobile only when the right code is entered."""
+
+    __tablename__ = "mobile_verifications"
+
+    verification_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    mobile: Mapped[str] = mapped_column(String(16))
 
 
 class JoinRequestStatus(str, enum.Enum):

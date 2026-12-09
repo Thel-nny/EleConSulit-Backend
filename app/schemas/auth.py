@@ -1,9 +1,10 @@
 import uuid
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models import Role
+from app.services.accounts import normalize_mobile
 
 
 class LoginRequest(BaseModel):
@@ -23,6 +24,8 @@ class MeResponse(BaseModel):
     role: Role
     # False right after sign-up: the app shows the "enter your code" screen.
     email_verified: bool
+    # Verified number for password recovery by SMS (+639XXXXXXXXX), or None.
+    mobile: str | None = None
 
 
 # Light check only (no extra library); the emailed code proves the address is real.
@@ -54,15 +57,52 @@ class RegisterLandlordRequest(_AccountFields):
     pass
 
 
-class ForgotPasswordRequest(BaseModel):
-    email: str = Field(min_length=3, max_length=255)
+MOBILE_HINT = "Enter a Philippine mobile number, like 0917 123 4567"
 
 
-class ResetPasswordRequest(BaseModel):
-    email: str = Field(min_length=3, max_length=255)
+def _mobile(value: str | None) -> str | None:
+    """Normalizes to +639XXXXXXXXX; a number that can't be one is a 422."""
+    if value is None:
+        return None
+    mobile = normalize_mobile(value)
+    if mobile is None:
+        raise ValueError(MOBILE_HINT)
+    return mobile
+
+
+class _RecoveryContact(BaseModel):
+    """Exactly one: the registered email, or the verified recovery mobile."""
+
+    email: str | None = Field(default=None, min_length=3, max_length=255)
+    mobile: str | None = Field(default=None, max_length=30)
+
+    _check_mobile = field_validator("mobile")(_mobile)
+
+    @model_validator(mode="after")
+    def _one_contact(self):
+        if (self.email is None) == (self.mobile is None):
+            raise ValueError("Send either email or mobile")
+        return self
+
+
+class ForgotPasswordRequest(_RecoveryContact):
+    pass
+
+
+class ResetPasswordRequest(_RecoveryContact):
     code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
     # Same rule as sign-up; bcrypt's 72-byte limit is checked in hash_password.
     new_password: str = Field(min_length=8, max_length=72)
+
+
+class MobileRequest(BaseModel):
+    mobile: str = Field(max_length=30)
+
+    _check_mobile = field_validator("mobile")(_mobile)
+
+
+class VerifyCodeRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
 
 
 class VerifyEmailRequest(BaseModel):

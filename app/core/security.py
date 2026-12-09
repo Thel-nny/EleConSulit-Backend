@@ -1,4 +1,5 @@
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -38,15 +39,30 @@ def create_access_token(user_id: uuid.UUID) -> str:
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def decode_access_token(token: str) -> uuid.UUID | None:
-    """Returns the user id, or None if the token is invalid or expired."""
+@dataclass(frozen=True)
+class TokenClaims:
+    user_id: uuid.UUID
+    issued_at: int  # "iat": Unix seconds, rounded down by PyJWT
+
+
+def decode_access_token(token: str) -> TokenClaims | None:
+    """Returns who the token is for and when it was made, or None if it is invalid or expired."""
     try:
         payload = jwt.decode(
             token,
             settings.jwt_secret,
             algorithms=[settings.jwt_algorithm],
-            options={"require": ["sub", "exp"]},
+            options={"require": ["sub", "exp", "iat"]},
         )
-        return uuid.UUID(payload["sub"])
-    except (jwt.PyJWTError, ValueError):
+        return TokenClaims(user_id=uuid.UUID(payload["sub"]), issued_at=int(payload["iat"]))
+    except (jwt.PyJWTError, ValueError, TypeError):
         return None
+
+
+def issued_before(claims: TokenClaims, moment: datetime) -> bool:
+    """True if the token was made before `moment` (e.g. a password reset).
+
+    "iat" has whole seconds only, so compare whole seconds: a token made in the same
+    second as the reset (the new one handed out by the reset itself) still counts as after.
+    """
+    return claims.issued_at < int(moment.timestamp())

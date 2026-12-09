@@ -1,30 +1,41 @@
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Response, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core import email as mailer
+from app.core import sms
 from app.core.clock import Now
-from app.core.deps import CurrentUser, DbSession
+from app.core.deps import CurrentUser, DbSession, VerifiedUser
 from app.core.security import create_access_token, verify_password
 from app.models import Role, User
 from app.schemas.auth import (
     ForgotPasswordRequest,
     LoginRequest,
     MeResponse,
+    MobileRequest,
     RegisterLandlordRequest,
     RegisterTenantRequest,
     ResetPasswordRequest,
     TokenResponse,
+    VerifyCodeRequest,
     VerifyEmailRequest,
 )
 from app.services.accounts import (
+    MAX_MOBILE_CODES_PER_DAY,
     CodeCheck,
     check_email_code,
+    check_mobile_code,
     check_reset_code,
     create_account,
     issue_email_code,
+    issue_mobile_code,
     issue_reset_code,
+    mobile_codes_today,
+    mobile_verification_sms,
+    mobile_wait,
     normalize_email,
     password_reset_email,
+    password_reset_sms,
     resend_wait,
     reset_wait,
     set_new_password,
@@ -179,21 +190,32 @@ def resend_verification(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _recovery_user(db: DbSession, body: ForgotPasswordRequest | ResetPasswordRequest) -> User | None:
+    """The account a recovery request names, by email or by verified mobile."""
+    if body.mobile is not None:
+        return db.scalar(select(User).where(User.mobile == body.mobile))
+    return db.scalar(select(User).where(User.email == normalize_email(body.email or "")))
+
+
 @router.post("/auth/forgot-password", status_code=status.HTTP_204_NO_CONTENT)
 def forgot_password(
     body: ForgotPasswordRequest, db: DbSession, now: Now, background: BackgroundTasks
 ) -> Response:
-    """Emails a 6-digit reset code.
+    """Sends a 6-digit reset code to the registered email, or texts it to the verified
+    recovery mobile (whichever the request names).
 
-    ALWAYS answers 204, whether or not the email has an account, so this form can't be
-    used to find out who is registered. Asking again within 60 seconds silently sends
-    nothing (the app shows its own countdown).
+    ALWAYS answers 204, whether or not the email or number has an account, so this form
+    can't be used to find out who is registered. Asking again within 60 seconds silently
+    sends nothing (the app shows its own countdown).
     """
-    user = db.scalar(select(User).where(User.email == normalize_email(body.email)))
+    user = _recovery_user(db, body)
     if user is not None and user.is_active and reset_wait(db, user, now) == 0:
         code = issue_reset_code(db, user, now)
         db.commit()
-        background.add_task(mailer.send_email, *password_reset_email(user, code))
+        if body.mobile is not None:
+            background.add_task(sms.send_sms, *password_reset_sms(user, code))
+        else:
+            background.add_task(mailer.send_email, *password_reset_email(user, code))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -208,13 +230,13 @@ def reset_password(body: ResetPasswordRequest, db: DbSession, now: Now) -> Token
     # different messages would reveal which emails have an account.
     refused = HTTPException(status.HTTP_400_BAD_REQUEST, RESET_CODE_REFUSED)
 
-    user = db.scalar(select(User).where(User.email == normalize_email(body.email)))
+    user = _recovery_user(db, body)
     if user is None or not user.is_active:
         raise refused
 
     result = check_reset_code(db, user, body.code, now)
     if result is CodeCheck.OK:
-        set_new_password(user, body.new_password, now)
+        set_new_password(user, body.new_password, now, proved_email=body.email is not None)
     db.commit()  # saves the attempt count even when the code is wrong
 
     if result is not CodeCheck.OK:
@@ -231,4 +253,67 @@ def me(user: CurrentUser) -> MeResponse:
         email=user.email,
         role=user.role,
         email_verified=user.email_verified_at is not None,
+        mobile=user.mobile,
     )
+
+
+MOBILE_TAKEN = "This number is already used by another account"
+
+
+@router.post("/me/mobile", status_code=status.HTTP_204_NO_CONTENT)
+def add_mobile(
+    body: MobileRequest, user: VerifiedUser, db: DbSession, now: Now, background: BackgroundTasks
+) -> Response:
+    """Step 1 of adding a recovery mobile: texts a 6-digit code to the number.
+
+    The number is saved only when the code is entered (step 2), so only a number the
+    user really has can receive password-reset codes.
+    """
+    if body.mobile == user.mobile:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    if db.scalar(select(User.user_id).where(User.mobile == body.mobile)) is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, MOBILE_TAKEN)
+
+    wait = mobile_wait(db, user, now)
+    if wait > 0:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"Please wait {wait} seconds before asking for a new code",
+            headers={"Retry-After": str(wait)},
+        )
+    if mobile_codes_today(db, user, now) >= MAX_MOBILE_CODES_PER_DAY:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many codes today. Please try again tomorrow",
+            headers={"Retry-After": str(24 * 60 * 60)},
+        )
+
+    code = issue_mobile_code(db, user, body.mobile, now)
+    db.commit()
+    background.add_task(sms.send_sms, *mobile_verification_sms(body.mobile, code))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/me/mobile/verify", status_code=status.HTTP_204_NO_CONTENT)
+def verify_mobile(body: VerifyCodeRequest, user: VerifiedUser, db: DbSession, now: Now) -> Response:
+    """Step 2: the texted code. On success the number becomes the recovery mobile."""
+    result, mobile = check_mobile_code(db, user, body.code, now)
+    db.commit()  # saves the attempt count even when the code is wrong
+    if result is not CodeCheck.OK or mobile is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, CODE_MESSAGES[result])
+
+    user.mobile = mobile
+    try:
+        db.commit()
+    except IntegrityError:  # another account verified this number in the meantime
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, MOBILE_TAKEN) from None
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete("/me/mobile", status_code=status.HTTP_204_NO_CONTENT)
+def remove_mobile(user: VerifiedUser, db: DbSession) -> Response:
+    """Stops password recovery by SMS for this account."""
+    user.mobile = None
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -79,7 +79,13 @@ def world(db: Session) -> World:
     room_b = make_room(db, landlord_b.user_id, "B1")
     db.add_all(
         [
-            TenantAssignment(tenant_id=tenant_a.user_id, room_id=room_a.room_id, start_date=date(2026, 11, 1)),
+            # Ends before "future" moves in: Postgres rejects overlapping stays in one room.
+            TenantAssignment(
+                tenant_id=tenant_a.user_id,
+                room_id=room_a.room_id,
+                start_date=date(2026, 11, 1),
+                end_date=date(2026, 12, 31),
+            ),
             TenantAssignment(tenant_id=tenant_b.user_id, room_id=room_b.room_id, start_date=date(2026, 11, 1)),
             TenantAssignment(
                 tenant_id=former.user_id,
@@ -105,6 +111,7 @@ def add_reading(db, submeter, kwh, at, status=ReadingStatus.ACCEPTED):
             source=ReadingSource.DEVICE,
             reading_kwh=None if kwh is None else Decimal(kwh),
             status=status,
+            flag_reason="Jump larger than max load" if status == ReadingStatus.FLAGGED else None,
             captured_at=at,
         )
     )
@@ -248,7 +255,7 @@ def add_forecast(db, submeter, status, mean=None, low=None, high=None, period_en
     db.add(
         Forecast(
             submeter_id=submeter.submeter_id,
-            period_start=date(2026, 12, 1),
+            period_start=period_end.replace(day=1),
             period_end=period_end,
             status=status,
             projected_cost_mean=mean,

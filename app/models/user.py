@@ -2,10 +2,10 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, String, Uuid, func
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum, Index, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db import Base
+from app.db import Base, UpdatedAtMixin
 
 
 class Role(str, enum.Enum):
@@ -14,8 +14,9 @@ class Role(str, enum.Enum):
     ADMIN = "ADMIN"
 
 
-class User(Base):
+class User(UpdatedAtMixin, Base):
     __tablename__ = "users"
+    __table_args__ = (CheckConstraint("trim(email) <> ''", name="email_not_blank"),)
 
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
@@ -35,3 +36,8 @@ class User(Base):
     @property
     def display_name(self) -> str:
         return f"{self.first_name} {self.last_name}".strip()
+
+
+# "Ana@x.com" and "ana@x.com" are the same account. The plain unique on email does
+# not catch that; this index does.
+Index("uq_users_email_lower", func.lower(User.email), unique=True)

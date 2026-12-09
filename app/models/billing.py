@@ -4,6 +4,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    CheckConstraint,
     Date,
     DateTime,
     Enum,
@@ -17,7 +18,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db import Base
+from app.db import Base, UpdatedAtMixin
 
 
 class BillingPeriodStatus(str, enum.Enum):
@@ -26,11 +27,20 @@ class BillingPeriodStatus(str, enum.Enum):
     BILLED = "BILLED"  # bills generated
 
 
-class BillingPeriod(Base):
-    """One billing month for one property, from cutoff to cutoff."""
+class BillingPeriod(UpdatedAtMixin, Base):
+    """One billing month for one property, from cutoff to cutoff (end_date inclusive)."""
 
     __tablename__ = "billing_periods"
-    __table_args__ = (UniqueConstraint("property_id", "start_date"),)
+    __table_args__ = (
+        UniqueConstraint("property_id", "start_date"),
+        CheckConstraint("end_date >= start_date", name="period_order"),
+        CheckConstraint(
+            "(main_bill_amount IS NULL OR main_bill_amount >= 0)"
+            " AND (main_meter_kwh IS NULL OR main_meter_kwh >= 0)"
+            " AND (effective_rate_per_kwh IS NULL OR effective_rate_per_kwh >= 0)",
+            name="amounts_not_negative",
+        ),
+    )
 
     billing_period_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     property_id: Mapped[uuid.UUID] = mapped_column(
@@ -61,7 +71,7 @@ class BillStatus(str, enum.Enum):
     SUPERSEDED = "SUPERSEDED"  # replaced by a newer version (never deleted)
 
 
-class Bill(Base):
+class Bill(UpdatedAtMixin, Base):
     """A tenant's bill for one billing period.
 
     Bills are never overwritten (R3.7.56). A correction creates a new row with
@@ -71,10 +81,33 @@ class Bill(Base):
 
     The readings, rate and amounts are copied into the bill, so an old bill
     still shows exactly what was charged after rates or readings change.
+
+    electricity_charge must equal total_kwh * rate_per_kwh rounded half-up to the
+    centavo; compute it with app.services.billing_math.electricity_charge.
+
+    On Postgres, triggers (migration 7f2c9e4b1a60) also reject:
+    - a billing period from another property than the tenant's room,
+    - readings from another submeter than the tenant's room,
+    - a revision of a bill for another tenant or period,
+    - any change to the amounts once the bill is no longer DRAFT.
     """
 
     __tablename__ = "bills"
-    __table_args__ = (UniqueConstraint("assignment_id", "billing_period_id", "version"),)
+    __table_args__ = (
+        UniqueConstraint("assignment_id", "billing_period_id", "version"),
+        CheckConstraint(
+            "previous_reading_kwh >= 0 AND current_reading_kwh >= 0 AND total_kwh >= 0"
+            " AND rate_per_kwh >= 0 AND electricity_charge >= 0 AND total_amount >= 0",
+            name="amounts_not_negative",
+        ),
+        # No check that total_kwh = current - previous: a meter that rolls over
+        # (99990 -> 00012) is billed for the wrapped difference.
+        # Version 1 is the original; every later version revises an earlier bill.
+        CheckConstraint(
+            "(version = 1 AND revises_bill_id IS NULL) OR (version > 1 AND revises_bill_id IS NOT NULL)",
+            name="version_chain",
+        ),
+    )
 
     bill_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     # RESTRICT everywhere: bills must never disappear because something else was deleted.

@@ -1,6 +1,8 @@
 from collections.abc import Generator
-from sqlalchemy import MetaData, create_engine
-from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from datetime import datetime
+
+from sqlalchemy import DateTime, MetaData, create_engine, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from app.core.config import settings
 
 NAMING_CONVENTION = {
@@ -14,6 +16,19 @@ NAMING_CONVENTION = {
 
 class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+class UpdatedAtMixin:
+    """Adds updated_at to a table whose rows can change.
+
+    On Postgres a trigger (migration 7f2c9e4b1a60) sets it on every UPDATE, including
+    raw SQL. onupdate covers ORM updates on SQLite in tests. audit_logs does not use
+    this: it is append-only.
+    """
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 engine = create_engine(settings.database_url, pool_pre_ping=True)

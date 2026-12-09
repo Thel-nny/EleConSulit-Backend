@@ -16,7 +16,10 @@ class AuditLog(Base):
     """Who changed what, when and why (manuscript Section 3.5.7).
 
     Written for reading corrections, bill entries, bills sent and payment
-    confirmations. Rows are only ever inserted, never updated or deleted.
+    confirmations. Rows are only ever inserted, never updated or deleted. On
+    Postgres a trigger (migration 7f2c9e4b1a60) makes UPDATE, DELETE and TRUNCATE
+    fail. Write the log row in the same transaction as the change it records.
+    Never put passwords, tokens, device keys or other secrets in old/new_value.
 
     Example: action="reading.corrected", entity_type="meter_reading",
     old_value={"reading_kwh": "1203.5"}, new_value={"reading_kwh": "1230.5"},

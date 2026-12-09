@@ -271,6 +271,19 @@ pytest
 
 Billing tests must compare the computed bill with a manual computation using the same readings and rate (Definition of Done, Section 3.1.5).
 
+### Postgres-only tests
+
+Most tests use in-memory SQLite. `tests/test_postgres_schema.py` runs the migrations on real Postgres and checks the rules SQLite cannot: no overlapping tenant stays or rates, the triggers (updated_at, append-only audit log, bill and reading consistency, frozen sent bills) and concurrent device uploads. It is skipped unless `TEST_POSTGRES_URL` is set.
+
+The database name must contain `test`, because the test **drops and rebuilds the `public` schema**. Never point it at your dev database or at Neon's main branch.
+
+```powershell
+docker run -d --rm --name eleconsulit-test-db -e POSTGRES_PASSWORD=test -e POSTGRES_DB=eleconsulit_test -p 55432:5432 postgres:16-alpine
+$env:TEST_POSTGRES_URL = "postgresql+psycopg://postgres:test@localhost:55432/eleconsulit_test"
+pytest
+docker stop eleconsulit-test-db
+```
+
 ---
 
 ## Firmware (ESP32-S3-CAM)

@@ -4,6 +4,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    CheckConstraint,
     Date,
     DateTime,
     Enum,
@@ -17,11 +18,14 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.db import Base
+from app.db import Base, UpdatedAtMixin
 
 
-class Property(Base):
+class Property(UpdatedAtMixin, Base):
     __tablename__ = "properties"
+    __table_args__ = (
+        CheckConstraint("cutoff_day IS NULL OR cutoff_day BETWEEN 1 AND 31", name="cutoff_day_range"),
+    )
 
     property_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     landlord_id: Mapped[uuid.UUID] = mapped_column(
@@ -39,7 +43,7 @@ class Property(Base):
     rooms: Mapped[list["Room"]] = relationship(back_populates="property")
 
 
-class Room(Base):
+class Room(UpdatedAtMixin, Base):
     """A rentable unit. The API calls it a "unit" (/v1/units/{id})."""
 
     __tablename__ = "rooms"
@@ -61,8 +65,14 @@ class MeterType(str, enum.Enum):
     STATIC_DISPLAY = "STATIC_DISPLAY"
 
 
-class Submeter(Base):
+class Submeter(UpdatedAtMixin, Base):
     __tablename__ = "submeters"
+    __table_args__ = (
+        CheckConstraint("num_digits > 0", name="num_digits_positive"),
+        CheckConstraint("decimal_places >= 0 AND decimal_places < num_digits", name="decimal_places_range"),
+        CheckConstraint("max_load_kw > 0", name="max_load_positive"),
+        CheckConstraint("initial_reading_kwh >= 0", name="initial_reading_not_negative"),
+    )
 
     submeter_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     room_id: Mapped[uuid.UUID] = mapped_column(
@@ -83,10 +93,19 @@ class Submeter(Base):
     room: Mapped[Room] = relationship(back_populates="submeter")
 
 
-class TenantAssignment(Base):
-    """A tenant living in a room. Active while start_date <= today <= end_date (or no end)."""
+class TenantAssignment(UpdatedAtMixin, Base):
+    """A tenant living in a room. Active while start_date <= today <= end_date (or no end).
+
+    end_date is the tenant's last day (inclusive). On Postgres, migration 7f2c9e4b1a60
+    rejects two assignments for the same room whose [start_date, end_date] ranges
+    overlap, so a room has at most one tenant on any day. Back-to-back stays (one ends
+    31 Jan, the next starts 1 Feb) are allowed.
+    """
 
     __tablename__ = "tenant_assignments"
+    __table_args__ = (
+        CheckConstraint("end_date IS NULL OR end_date >= start_date", name="end_not_before_start"),
+    )
 
     assignment_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     tenant_id: Mapped[uuid.UUID] = mapped_column(

@@ -1,4 +1,8 @@
+"""Give a demo room a new join code and save it as a QR image (development only).
 
+Prints the code, saves dev-room-qr.png, and draws the QR in the terminal.
+Usage: python -m app.devtools.make_room_qr [--room "Room 1"] [--property "Demo Boarding House"]
+"""
 
 import argparse
 import sys

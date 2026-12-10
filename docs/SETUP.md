@@ -122,6 +122,8 @@ Open `.env` in VS Code and change **only these two lines**:
 
 Leave `DATABASE_URL` pointing at `localhost:5432`. That is the local database Docker will start in the next step.
 
+Leave everything else as it is. In particular, `EMAIL_BACKEND=console` and `SMS_BACKEND=console` mean sign-up and password-reset codes are **printed in the API logs instead of being sent**, so you don't need an email or SMS account. Every setting is explained in `.env.example` and in the README's *Environment Variables* section.
+
 > **Security rules:**
 > - Never commit `.env`.
 > - Never paste its contents, the Neon connection string or any password into the group chat, an issue or a screenshot.
@@ -175,6 +177,15 @@ You should see lines starting with `created`. Running the seed again is safe; it
 | Tenant | `tenant@demo.local` | `demo12345` |
 | Admin | the `ADMIN_EMAIL` in your `.env` | the `ADMIN_PASSWORD` in your `.env` |
 
+**Optional: a room QR code for testing tenant sign-up in the app.**
+
+```powershell
+pip install "qrcode[pil]"            # once, for the QR image
+python -m app.devtools.make_room_qr
+```
+
+It prints a room code like `ABCD-2345` and saves `dev-room-qr.png`. In the app, choose **Tenant**, then scan the image or type the code. Running it again makes a new code; the old one stops working.
+
 ---
 
 ## Step 7: Check that it works
@@ -216,7 +227,7 @@ With `(.venv)` active:
 python -m pytest
 ```
 
-All tests should pass. They take about 2 minutes. The tests use their own temporary in-memory database, so they don't touch your data.
+All tests should pass. They take about 5 minutes. The tests use their own temporary in-memory database, so they don't touch your data.
 
 **🎉 Setup is done.**
 
@@ -229,14 +240,25 @@ When you sit down to work:
 ```powershell
 cd C:\Capstone\EleConSulit-Backend
 .venv\Scripts\Activate.ps1
-git checkout main
+git switch dev                        # the team's shared branch
 git pull                              # get everyone's latest changes
 pip install -r requirements-dev.txt   # in case someone added a package
+docker compose up -d                  # start in the background; add --build if the Dockerfile or requirements changed
 alembic upgrade head                  # in case someone added a migration
-docker compose up                     # add --build if the Dockerfile or requirements changed
 ```
 
-To stop everything, press `Ctrl+C` in the Docker terminal, or run `docker compose down`. Your data is kept for next time.
+While you work:
+
+| Task | Command |
+| --- | --- |
+| See the API logs, including printed sign-up and reset codes | `docker compose logs -f api` |
+| Run the tests | `python -m pytest` (add `-x -q` to stop at the first failure) |
+| Recreate the demo data | `python -m app.devtools.seed` |
+| New room QR for the app | `python -m app.devtools.make_room_qr` |
+
+The README's *Daily Commands* section has the full list.
+
+To stop everything, run `docker compose down` (or press `Ctrl+C` if you started without `-d`). Your data is kept for next time.
 
 ### Making a change
 
@@ -281,6 +303,8 @@ To stop everything, press `Ctrl+C` in the Docker terminal, or run `docker compos
 | `alembic`: `Target database is not up to date` | Run `alembic upgrade head` first. |
 | `alembic`: `Multiple head revisions` | Two people created migrations at the same time. Tell Thelanny; don't fix it alone. |
 | Login returns 401 | Wrong email or password, or you skipped the seed step. Run `python -m app.devtools.seed`. |
+| Sign-up or reset code never arrives | With `EMAIL_BACKEND=console` it is only printed. Run `docker compose logs -f api` and look for the code. |
+| `Field required` for `database_url`, `jwt_secret` or `admin_email` | Your `.env` is missing or incomplete. Do Step 4 again. |
 | The phone app can't reach the API | Phone and laptop must be on the same Wi-Fi. In the app's `.env`, use your laptop's IPv4 address from `ipconfig`, not `localhost`. Allow port 8000 in Windows Defender Firewall if needed. |
 | Everything is broken and you want a clean start | `docker compose down -v` (**deletes your local database**), then repeat Steps 5–6. |
 

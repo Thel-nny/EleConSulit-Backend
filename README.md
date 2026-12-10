@@ -5,10 +5,10 @@ Backend API for **EleConSulit**, an ESP32-S3-CAM and OCR-based system for submet
 This repository contains:
 
 - the **FastAPI** server used by the mobile app, the admin web interface, and the ESP32-S3-CAM devices
-- the **OCR pipeline** (OpenCV + Tesseract) that turns meter images into kWh readings
-- the **forecasting** (Bayesian degree-day regression) and **billing** logic
-- the **database migrations** (Alembic) for PostgreSQL / Neon
-- the **ESP32-S3-CAM firmware** (PlatformIO, in `firmware/`)
+- the **database models and migrations** (SQLAlchemy + Alembic) for PostgreSQL / Neon
+- accounts and security: sign-in, sign-up with emailed codes, password reset by email or SMS, role-based access
+- room join codes (QR), tenant join requests, readings, summaries, bills, and private payment proofs
+- planned: the **OCR pipeline** (OpenCV + Tesseract), **forecasting** (Bayesian degree-day regression), and scheduled billing jobs
 
 The mobile app lives in a separate repository: [EleConSulit-Frontend](https://github.com/Thel-nny/EleConSulit-Frontend).
 
@@ -16,19 +16,202 @@ The mobile app lives in a separate repository: [EleConSulit-Frontend](https://gi
 
 ## Table of Contents
 
-1. [Tech Stack](#tech-stack)
-2. [Project Structure](#project-structure)
-3. [Prerequisites](#prerequisites)
-4. [Getting Started (Docker, recommended)](#getting-started-docker-recommended)
-5. [Getting Started (without Docker)](#getting-started-without-docker)
-6. [Environment Variables](#environment-variables)
-7. [Database: Local Postgres and Neon](#database-local-postgres-and-neon)
-8. [Database Migrations (Alembic)](#database-migrations-alembic)
-9. [Running Tests](#running-tests)
-10. [Firmware (ESP32-S3-CAM)](#firmware-esp32-s3-cam)
-11. [Team Workflow](#team-workflow)
-12. [Troubleshooting](#troubleshooting)
-13. [Team](#team)
+1. [Quick Start](#quick-start)
+2. [Daily Commands](#daily-commands)
+3. [Environment Variables](#environment-variables)
+4. [Developer Tools](#developer-tools)
+5. [Trying the App Flows Locally](#trying-the-app-flows-locally)
+6. [Tech Stack](#tech-stack)
+7. [Project Structure](#project-structure)
+8. [Database: Local Postgres and Neon](#database-local-postgres-and-neon)
+9. [Database Migrations (Alembic)](#database-migrations-alembic)
+10. [Running Tests](#running-tests)
+11. [Firmware (ESP32-S3-CAM)](#firmware-esp32-s3-cam)
+12. [Team Workflow](#team-workflow)
+13. [Troubleshooting](#troubleshooting)
+14. [Team](#team)
+
+---
+
+## Quick Start
+
+> **First time?** Follow the full step-by-step guide in **[docs/SETUP.md](docs/SETUP.md)**. It explains every step, how to check it worked, and how to fix common errors. The summary below is for people who have done it before.
+
+You need: Git, Python 3.12, Docker Desktop (running), and VS Code. Commands are for **PowerShell**, run from the `EleConSulit-Backend` folder.
+
+```powershell
+# 1. Get the code
+git clone https://github.com/Thel-nny/EleConSulit-Backend.git
+cd EleConSulit-Backend
+
+# 2. Python environment and packages
+py -3.12 -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements-dev.txt
+
+# 3. Settings: copy the template, then set JWT_SECRET and ADMIN_PASSWORD in .env
+copy .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(48))"   # paste the output as JWT_SECRET
+
+# 4. Start Postgres + API + Adminer (leave this terminal running)
+docker compose up --build
+
+# 5. In a SECOND terminal (activate .venv again): create tables and demo data
+.venv\Scripts\Activate.ps1
+alembic upgrade head
+python -m app.devtools.seed
+
+# 6. Check
+python -m pytest
+```
+
+Then open:
+
+| URL | What it is |
+| --- | --- |
+| http://localhost:8000/health | Should return `{"status":"ok"}` |
+| http://localhost:8000/health/db | Should return `{"database":"ok"}` |
+| http://localhost:8000/docs | Interactive API documentation (Swagger UI) |
+| http://localhost:8080 | Adminer (database browser). System: PostgreSQL, Server: `db`, User/Password/Database: `eleconsulit` |
+
+**Demo accounts** (created by the seed step, local only, `ENVIRONMENT=development`):
+
+| Role | Email | Password |
+| --- | --- | --- |
+| Landlord | `landlord@demo.local` | `demo12345` |
+| Tenant | `tenant@demo.local` | `demo12345` |
+| Admin | your `ADMIN_EMAIL` | your `ADMIN_PASSWORD` |
+
+---
+
+## Daily Commands
+
+### Start of the day
+
+```powershell
+cd <your folder>\EleConSulit-Backend
+.venv\Scripts\Activate.ps1
+git switch dev                         # or the branch you are working on
+git pull                               # get everyone's latest changes
+pip install -r requirements-dev.txt    # in case someone added a package
+docker compose up -d                   # start db + api + adminer in the background
+alembic upgrade head                   # in case someone added a migration
+```
+
+Add `--build` to `docker compose up` if `requirements.txt` or the `Dockerfile` changed.
+
+### While working
+
+| Task | Command |
+| --- | --- |
+| See API logs (emailed/texted codes appear here in development) | `docker compose logs -f api` |
+| Run all tests | `python -m pytest` |
+| Run one test file / one test | `python -m pytest tests/test_auth.py` / `python -m pytest -k login` |
+| Stop at the first failure, quiet output | `python -m pytest -x -q` |
+| Recreate demo data (safe to repeat) | `python -m app.devtools.seed` |
+| Make a test room QR for the app | `python -m app.devtools.make_room_qr` |
+| Check email/SMS sending works | `python -m app.devtools.send_test_code --email you@example.com` |
+| Which migration the database is on | `alembic current` |
+| New migration after changing a model | `alembic revision --autogenerate -m "short description"` |
+| Apply migrations | `alembic upgrade head` |
+| Restart the API container | `docker compose restart api` |
+| Run the API without Docker (needs your own database) | `uvicorn app.main:app --reload --host 0.0.0.0 --port 8000` |
+
+The API in Docker reloads by itself when you save a `.py` file in `app/`.
+
+### End of the day
+
+```powershell
+python -m pytest            # everything green before you commit
+git status                  # check what you changed (never .env)
+docker compose down         # stop containers; your data is kept
+```
+
+`docker compose down -v` also **deletes your local database**. Use it only for a clean start, then repeat `alembic upgrade head` and the seed step.
+
+---
+
+## Environment Variables
+
+All settings live in `.env` (copied from `.env.example`). **Never commit `.env`**; it is in `.gitignore`. Never paste its values in the group chat, an issue or a screenshot.
+
+They are read by `app/core/config.py`. **Required** ones have no default: the API won't start without them.
+
+### Required
+
+| Variable | Example | What it does |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgresql+psycopg://eleconsulit:eleconsulit@localhost:5432/eleconsulit` | Database connection. Keep `localhost` for alembic, seed and pytest; Docker Compose replaces it inside the `api` container. For Neon, see [below](#setting-up-neon). |
+| `JWT_SECRET` | long random string | Signs login tokens, emailed codes and payment-proof links. Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Changing it signs everyone out. |
+| `ADMIN_EMAIL` | `admin@eleconsulit.local` | First system administrator, created by `python -m app.devtools.seed` |
+| `ADMIN_PASSWORD` | strong password | That administrator's password |
+
+### Optional (defaults shown)
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `ENVIRONMENT` | `development` | `development`, `staging` or `production`. Demo accounts and `make_room_qr` only work in `development`. Outside it, the API warns at startup if codes would only be printed. |
+| `JWT_ALGORITHM` | `HS256` | Token signing algorithm. Leave as is. |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `1440` | How long a login lasts (1440 = 1 day) |
+| `EMAIL_BACKEND` | `console` | `console` prints emails (sign-up and reset codes) in the API terminal. `smtp` really sends them. |
+| `SMTP_HOST` | *(empty)* | Mail server, e.g. `smtp.gmail.com`. Needed when `EMAIL_BACKEND=smtp`. |
+| `SMTP_PORT` | `587` | `587` for starttls, `465` for ssl |
+| `SMTP_SECURITY` | `starttls` | `starttls`, `ssl`, or `none` (local test servers only) |
+| `SMTP_USER` | *(empty)* | Mail account login. Needed when `EMAIL_BACKEND=smtp`. |
+| `SMTP_PASSWORD` | *(empty)* | For Gmail, a 16-letter **App Password** (Google Account → Security → 2-Step Verification → App passwords), not your normal password |
+| `EMAIL_FROM` | `EleConSulit <no-reply@example.com>` | Sender shown to users. For Gmail, use the same address as `SMTP_USER`. |
+| `SMS_BACKEND` | `console` | `console` prints texts in the API terminal. `semaphore` sends them through [Semaphore](https://semaphore.co) (Philippine SMS). |
+| `SEMAPHORE_API_KEY` | *(empty)* | From your Semaphore dashboard. Needed when `SMS_BACKEND=semaphore`. |
+| `SMS_SENDER_NAME` | *(empty)* | A sender name approved in your Semaphore account; empty uses Semaphore's default |
+| `UPLOAD_DIR` | `uploads` | Folder for uploaded files (payment proofs). Never served publicly. Docker uses `/app/uploads`. |
+| `OCR_CONFIDENCE_THRESHOLD` | `60` | Readings below this OCR confidence (0–100) are flagged for review |
+| `READING_STALE_AFTER_MINUTES` | `180` | After this long, the latest accepted reading is shown as "stale" |
+| `CDD_REFERENCE_TEMP_C` | `24` | Reference temperature for cooling degree days (forecast) |
+| `WEATHER_OFFLINE` | `false` | `true` skips Open-Meteo weather calls (work offline) |
+| `APP_NAME` | `EleConSulit API` | Title shown on the `/docs` page |
+
+**For local development** you only need to change `JWT_SECRET` and `ADMIN_PASSWORD`. With the `console` defaults, every emailed or texted code appears in `docker compose logs -f api`.
+
+**To really send codes**, set `EMAIL_BACKEND=smtp` (and the `SMTP_*` lines) and/or `SMS_BACKEND=semaphore` (and `SEMAPHORE_API_KEY`), then check with:
+
+```powershell
+python -m app.devtools.send_test_code --email you@example.com --mobile 09171234567
+```
+
+When you add a new setting:
+
+1. add it to `app/core/config.py`,
+2. add it to `.env.example` with a safe example value and a comment,
+3. add it to the tables above,
+4. tell the team in the group chat.
+
+---
+
+## Developer Tools
+
+All are run from the backend folder with `.venv` active.
+
+| Command | What it does |
+| --- | --- |
+| `python -m app.devtools.seed` | Creates the admin account. In `development` it also creates the demo landlord and tenant (already email-verified) and a demo boarding house with a room, submeter, a month of readings and a forecast. Safe to run again. |
+| `python -m app.devtools.make_room_qr` | Development only. Gives the demo "Room 1" a new join code, prints it, and saves `dev-room-qr.png` to scan with the app. Options: `--room "Room 1" --property "Demo Boarding House"`. Needs `pip install "qrcode[pil]"` for the image; the code is printed either way. |
+| `python -m app.devtools.send_test_code --email you@example.com` | Sends a test email with your current `.env` settings |
+| `python -m app.devtools.send_test_code --mobile 09171234567` | Sends a test SMS with your current `.env` settings |
+
+With Docker only (no `.venv`), prefix any of them with `docker compose exec api`, for example `docker compose exec api python -m app.devtools.seed`.
+
+---
+
+## Trying the App Flows Locally
+
+| Flow | How |
+| --- | --- |
+| Sign in | Use a demo account from [Quick Start](#quick-start). |
+| Tenant sign-up | Run `python -m app.devtools.make_room_qr`, then in the app choose Tenant and scan `dev-room-qr.png` (or type the printed code). After sign-up, the 6-digit email code appears in `docker compose logs -f api` (with `EMAIL_BACKEND=console`). |
+| Approve the tenant | Sign in as `landlord@demo.local` and open **Requests**. |
+| Forgot password | Tap **Forgot password?** on sign-in. The reset code appears in the API logs. |
+| Try the API without the app | Open http://localhost:8000/docs, call `POST /v1/auth/login`, copy `access_token`, click **Authorize**, paste it, then try `GET /v1/me`. |
 
 ---
 
@@ -42,8 +225,9 @@ The mobile app lives in a separate repository: [EleConSulit-Frontend](https://gi
 | ORM and migrations | SQLAlchemy 2 + Alembic |
 | Settings | pydantic-settings (reads `.env`) |
 | Auth | JWT (PyJWT) + bcrypt password hashing |
+| Email / SMS codes | SMTP (e.g. Gmail) / Semaphore |
 | OCR | OpenCV (preprocessing) + Tesseract via pytesseract |
-| Forecasting | NumPy / pandas, Bayesian degree-day regression |
+| Forecasting | NumPy, Bayesian degree-day regression |
 | Weather data | Open-Meteo API (via httpx) |
 | Scheduled jobs | APScheduler (cutoff billing, daily notifications) |
 | Tests | pytest |
@@ -58,138 +242,38 @@ The mobile app lives in a separate repository: [EleConSulit-Frontend](https://gi
 ```
 EleConSulit-Backend/
 ├── app/
-│   ├── main.py              # FastAPI app: creates the app and registers routers
+│   ├── main.py              # Creates the FastAPI app, registers routers, /health endpoints
 │   ├── db.py                # SQLAlchemy engine, session, Base, get_db dependency
 │   ├── core/
-│   │   ├── config.py        # Settings loaded from environment variables
-│   │   └── security.py      # Password hashing and JWT helpers
-│   ├── models/              # SQLAlchemy models, one file per area (users, readings, billing ...)
-│   ├── schemas/             # Pydantic request/response models
-│   ├── routers/             # API endpoints grouped by feature (auth, devices, readings, bills ...)
-│   ├── services/            # Business logic: OCR, validation, forecasting, billing
-│   └── devtools/            # Seed data and helper scripts for development only
-├── migrations/              # Alembic migration scripts
+│   │   ├── config.py        # All settings, read from .env
+│   │   ├── security.py      # Password hashing and login tokens (JWT)
+│   │   ├── deps.py          # Current user and role checks for endpoints
+│   │   ├── codes.py         # Join codes and one-time codes
+│   │   ├── email.py         # Sends email (console or SMTP)
+│   │   ├── sms.py           # Sends SMS (console or Semaphore)
+│   │   └── clock.py         # UTC time and Manila calendar days
+│   ├── models/              # Database tables: users, properties/rooms, devices, readings, billing, invites, rates, audit
+│   ├── schemas/             # Request/response shapes: auth, join, units, bills
+│   ├── routers/             # Endpoints: auth, invites (join codes/requests), properties, units, bills
+│   ├── services/            # Logic: access rules, accounts, joining, login limits, summaries, payment proofs
+│   └── devtools/            # seed, make_room_qr, send_test_code (development only)
+├── migrations/              # Alembic migration scripts (migrations/versions/)
 ├── alembic.ini              # Alembic configuration
-├── tests/                   # pytest tests
-├── firmware/                # ESP32-S3-CAM PlatformIO project
-├── docs/                    # Diagrams (ERD, architecture) and technical notes
+├── tests/                   # pytest tests (in-memory database)
+├── docs/SETUP.md            # Step-by-step setup guide for new team members
 ├── Dockerfile
 ├── docker-compose.yml       # Local Postgres + API + Adminer
-├── requirements.txt         # Runtime dependencies
-├── requirements-dev.txt     # Test and development dependencies
+├── requirements.txt         # Runtime packages
+├── requirements-dev.txt     # Runtime + test packages
 └── .env.example             # Template for your local .env
 ```
 
 Rules of thumb:
 
 - **Routers** only read the request, call a service, and return a response.
-- **Services** hold the logic (OCR, the four reading-validation rules, billing math, forecasting) so it can be tested without HTTP.
+- **Services** hold the logic so it can be tested without HTTP.
+- **Who may see what** is decided in `app/services/access.py`, in the database query, never only in the app.
 - **Every model must be imported in `app/models/__init__.py`**, otherwise Alembic will not see it.
-
----
-
-## Prerequisites
-
-Install these once:
-
-- [Git](https://git-scm.com/)
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/) (recommended path)
-- [Python 3.12](https://www.python.org/downloads/) (needed for the non-Docker path and for running Alembic locally)
-- [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) (only for the non-Docker path; the Docker image already includes it)
-- [VS Code](https://code.visualstudio.com/) with the Python and PlatformIO extensions (PlatformIO only if you work on firmware)
-
----
-
-## Getting Started (Docker, recommended)
-
-> **New to the team?** Follow the step-by-step guide in [docs/SETUP.md](docs/SETUP.md). It covers installing the tools, checking that everything works, and fixing common errors.
-
-Docker runs Postgres, the API, and Adminer (a database browser) with one command, so every team member has the same setup.
-
-```powershell
-# 1. Clone the repository
-git clone https://github.com/Thel-nny/EleConSulit-Backend.git
-cd EleConSulit-Backend
-
-# 2. Create your local environment file and fill in the values
-copy .env.example .env
-
-# 3. Build and start the containers
-docker compose up --build
-
-# 4. In a second terminal, create the database tables
-docker compose exec api alembic upgrade head
-```
-
-Then open:
-
-| URL | What it is |
-| --- | --- |
-| http://localhost:8000/health | Should return `{"status": "ok"}` |
-| http://localhost:8000/docs | Interactive API documentation (Swagger UI) |
-| http://localhost:8080 | Adminer. System: PostgreSQL, Server: `db`, User/Password/Database: `eleconsulit` |
-
-Code in `app/` reloads automatically while the containers are running.
-
-Useful commands:
-
-```powershell
-docker compose up -d          # start in the background
-docker compose logs -f api    # follow API logs
-docker compose down           # stop containers (data is kept)
-docker compose down -v        # stop and DELETE the local database
-docker compose up --build     # rebuild after changing requirements.txt or the Dockerfile
-```
-
----
-
-## Getting Started (without Docker)
-
-Use this if Docker is too heavy for your laptop. You will need a Postgres database: either install Postgres locally or use your own Neon branch (see [Database](#database-local-postgres-and-neon)).
-
-```powershell
-# 1. Create and activate a virtual environment
-py -3.12 -m venv .venv
-.venv\Scripts\Activate.ps1
-
-# 2. Install dependencies
-pip install -r requirements-dev.txt
-
-# 3. Create your .env and set DATABASE_URL to your database
-copy .env.example .env
-
-# 4. Create the tables
-alembic upgrade head
-
-# 5. Run the API
-uvicorn app.main:app --reload
-```
-
-If PowerShell blocks `Activate.ps1`, run once:
-`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
-
----
-
-## Environment Variables
-
-Copy `.env.example` to `.env`. **Never commit `.env`.** It is already in `.gitignore`.
-
-| Variable | Example | Description |
-| --- | --- | --- |
-| `DATABASE_URL` | `postgresql+psycopg://user:pass@host/db?sslmode=require` | Database connection. Docker Compose overrides this with the local `db` container. |
-| `JWT_SECRET` | long random string | Signs login tokens. Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-| `ADMIN_EMAIL` | `admin@eleconsulit.local` | First system administrator account, created on startup if missing |
-| `ADMIN_PASSWORD` | strong password | Password of that admin account |
-| `OCR_CONFIDENCE_THRESHOLD` | `60` | Readings below this OCR confidence are flagged for review (validation rule 4) |
-| `CDD_REFERENCE_TEMP_C` | `24` | Reference temperature for cooling degree days |
-| `WEATHER_OFFLINE` | `false` | `true` skips Open-Meteo calls and uses cached temperatures (useful offline) |
-| `UPLOAD_DIR` | `uploads` | Folder where meter images are saved in development |
-
-When you add a new variable:
-
-1. add it to `app/core/config.py`,
-2. add it to `.env.example` with a safe example value,
-3. tell the team in the group chat.
 
 ---
 
@@ -215,7 +299,7 @@ Neon gives two connection strings:
 
 Neon suspends idle databases, so the first request after a pause can take a second or two. The engine uses `pool_pre_ping=True` to recover from dropped connections.
 
-Only the Scrum Master runs migrations on the Neon `main` branch.
+Only the Scrum Master runs migrations or the seed on Neon. Never run them against Neon from your own `.env` unless asked.
 
 ---
 
@@ -240,7 +324,7 @@ alembic upgrade head
 # 5. Commit the model change and the migration file together
 ```
 
-With Docker, prefix the commands with `docker compose exec api`, for example
+With Docker only, prefix the commands with `docker compose exec api`, for example
 `docker compose exec api alembic upgrade head`.
 
 ### Other commands
@@ -256,7 +340,7 @@ alembic merge heads -m "merge"   # fix multiple heads
 ### Rules
 
 - Never edit a migration that is already merged into `main`. Create a new one.
-- Pull `main` before generating a migration, to avoid two migrations with the same parent.
+- Pull the latest `dev` before generating a migration, to avoid two migrations with the same parent.
 - Migrations and the model changes that need them go in the same pull request.
 
 ---
@@ -264,12 +348,16 @@ alembic merge heads -m "merge"   # fix multiple heads
 ## Running Tests
 
 ```powershell
-# With Docker
-docker compose exec api pytest
+# Virtual environment active
+python -m pytest              # all tests (about 5 minutes)
+python -m pytest -x -q        # stop at the first failure
+python -m pytest tests/test_privacy.py
 
-# Without Docker (virtual environment active)
-pytest
+# With Docker only
+docker compose exec api python -m pytest
 ```
+
+Tests use their own temporary in-memory database, so they never touch your data, and they need no email or SMS account.
 
 Billing tests must compare the computed bill with a manual computation using the same readings and rate (Definition of Done, Section 3.1.5).
 
@@ -277,7 +365,7 @@ Billing tests must compare the computed bill with a manual computation using the
 
 ## Firmware (ESP32-S3-CAM)
 
-The firmware lives in `firmware/` and is a PlatformIO project.
+The firmware is a PlatformIO project in `firmware/`. **It is not in this repository yet**; ask Prince for the current copy until it is committed.
 
 1. Install the PlatformIO extension in VS Code.
 2. Open the `firmware/` folder in VS Code.
@@ -327,12 +415,21 @@ A task is done when:
 
 | Problem | Fix |
 | --- | --- |
+| `Field required` … `database_url` / `jwt_secret` / `admin_email` at startup | `.env` is missing or lacks a required setting. Copy `.env.example` to `.env` and fill it in. |
 | `Invalid requirement` during `pip install` | A line in `requirements*.txt` is not a valid requirement. Comments must start with `#`. |
 | `ModuleNotFoundError: app` when running Alembic | Run Alembic from the repository root, where `alembic.ini` is. |
+| `alembic upgrade head`: `connection refused` | The `db` container isn't running (`docker compose up -d`), or `DATABASE_URL` says `db` instead of `localhost`. |
 | Autogenerate creates an empty migration | The model is not imported in `app/models/__init__.py`. |
+| `Multiple head revisions` | Two branches added migrations in parallel. Run `alembic merge heads -m "merge"` (tell the Scrum Master). |
 | `port 5432 is already in use` | A local Postgres is running. Stop it, or change the left port in `docker-compose.yml` (for example `"5433:5432"`). |
+| Sign-up or reset code never arrives | With `EMAIL_BACKEND=console` it is only printed: run `docker compose logs -f api`. With `smtp`, run `python -m app.devtools.send_test_code --email you@example.com` and read the error. |
+| Gmail: `Username and Password not accepted` | Use a 16-letter App Password, not your Gmail password, and turn on 2-Step Verification. |
+| API startup warns `Code delivery: …` | Email/SMS settings are incomplete for your `ENVIRONMENT`. The warning says which setting is missing. |
+| Login returns 401 for demo accounts | Run `python -m app.devtools.seed`. |
+| Login returns 429 | Too many wrong passwords for that email. Wait 15 minutes. |
+| `make_room_qr`: `Refusing to run` | It only works with `ENVIRONMENT=development`. |
 | `tesseract is not installed or it's not in your PATH` | Without Docker, install Tesseract and add its folder to PATH. |
-| Phone cannot reach the API | Use your computer's LAN IP (e.g. `http://192.168.1.10:8000`) in the frontend `.env`, not `localhost`. Phone and computer must be on the same Wi-Fi. Allow port 8000 through Windows Firewall. |
+| Phone cannot reach the API | Use your computer's LAN IP (e.g. `http://192.168.1.10:8000`) in the frontend `.env`, not `localhost`. Phone and computer must be on the same Wi-Fi. Allow port 8000 through Windows Defender Firewall. |
 | First Neon request is slow | Normal: Neon wakes from suspend. |
 
 ---

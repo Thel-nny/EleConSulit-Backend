@@ -151,6 +151,8 @@ They are read by `app/core/config.py`. **Required** ones have no default: the AP
 
 | Variable | Default | What it does |
 | --- | --- | --- |
+| `DEMO_LANDLORD_EMAIL` | `landlord@demo.local` | Email of the seeded demo landlord (development only) |
+| `DEMO_TENANT_EMAIL` | `tenant@demo.local` | Email of the seeded demo tenant (development only) |
 | `ENVIRONMENT` | `development` | `development`, `staging` or `production`. Demo accounts and `make_room_qr` only work in `development`. Outside it, the API warns at startup if codes would only be printed. |
 | `JWT_ALGORITHM` | `HS256` | Token signing algorithm. Leave as is. |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `1440` | How long a login lasts (1440 = 1 day) |

@@ -48,6 +48,9 @@ class Settings(BaseSettings):
 
     admin_email: str
     admin_password: str
+    # Demo accounts, seeded only in development. Use real inboxes to receive their codes.
+    demo_landlord_email: str = "landlord@demo.local"
+    demo_tenant_email: str = "tenant@demo.local"
 
     upload_dir: str = "uploads"
     ocr_confidence_threshold: float = 60

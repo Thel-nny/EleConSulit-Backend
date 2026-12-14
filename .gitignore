@@ -11,3 +11,5 @@ firmware/src/secrets.h
 node_modules/
 ocr-dataset/
 ocr-output/
+runs/
+trained-models/

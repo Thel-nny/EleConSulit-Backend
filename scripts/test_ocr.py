@@ -16,6 +16,7 @@ from app.services.ocr.recognition import (
 # IMAGE_PATH = "ocr-dataset/digital-static/1010a_jpg.jpg"
 IMAGE_PATH = "ocr-dataset/digital-static/Mtr12_jpg.jpg"
 # IMAGE_PATH = "ocr-dataset/digital-static/img19_jpeg.jpg"
+# IMAGE_PATH = "ocr-dataset/digital-wheel/KakaoTalk_20230213_214802917_06_jpg.jpg"
 
 # Temporary ROI coordinates.
 # Change these based on your actual meter image.

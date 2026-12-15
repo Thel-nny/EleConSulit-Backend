@@ -1,64 +1,114 @@
 
-import os
+from pathlib import Path
 import cv2
 
 from app.services.ocr.preprocessing import (
     load_image,
-    crop_roi,
     preprocess_image
 )
 
 from app.services.ocr.recognition import (
+    configure_tesseract,
     recognize_text
 )
 
+from scripts.predict import detect_and_crop
 
-# IMAGE_PATH = "ocr-dataset/digital-static/1010a_jpg.jpg"
-IMAGE_PATH = "ocr-dataset/digital-static/Mtr12_jpg.jpg"
-# IMAGE_PATH = "ocr-dataset/digital-static/img19_jpeg.jpg"
-# IMAGE_PATH = "ocr-dataset/digital-wheel/KakaoTalk_20230213_214802917_06_jpg.jpg"
 
-# Temporary ROI coordinates.
-# Change these based on your actual meter image.
-# roi = (x, y, width, height)
-ROI = (165, 165, 285, 130)
+# Project root
+ROOT = Path(__file__).resolve().parents[1]
+
+# Test images
+TEST_IMAGES = [
+    ROOT / "ocr-dataset" / "digital-static" / "Mtr12_jpg.jpg",
+    ROOT / "ocr-dataset" / "digital-wheel" / "img12_jpeg.jpg"
+]
+
+# Output directory
+OUTPUT_DIR = ROOT / "runs" / "ocr"
 
 
 def main():
 
-    # Load original image
-    image = load_image(IMAGE_PATH)
+    # Configure Tesseract
+    configure_tesseract()
 
-    # Crop the numerical display
-    cropped = crop_roi(image, ROI)
+    for image_path in TEST_IMAGES:
 
-    # Generate preprocessing variations
-    processed_images = preprocess_image(cropped)
+        print("\n" + "=" * 50)
+        print(f"IMAGE: {image_path.name}")
+        print("=" * 50)
 
-    os.makedirs("ocr-output", exist_ok=True)
+        # 1. Load original image
+        image = load_image(str(image_path))
 
-    print("\n========== OCR RESULTS ==========\n")
+        # 2. Detect and crop display using RF-DETR
+        detections = detect_and_crop(
+            image,
+            threshold=0.5
+        )
 
-    # Test each preprocessing method
-    for method, processed in processed_images.items():
+        if not detections:
+            print("No display detected. Skipping image.")
+            continue
 
-        result = recognize_text(processed)
+        # Create output directory for this image
+        image_output = OUTPUT_DIR / image_path.stem
+        image_output.mkdir(parents=True, exist_ok=True)
 
-        print(f"Method: {method}")
-        print(f"Recognized: {result['raw_text']}")
-        print(f"Confidence: {result['confidence']}")
-        print("--------------------------------")
+        # 3. Process each detected display
+        for detection in detections:
 
-        # Save processed image
-        output_path = f"ocr-output/{method}.jpg"
+            index = detection["index"]
+            crop = detection["crop"]
+            confidence = detection["confidence"]
 
-        cv2.imwrite(output_path, processed)
+            print(f"\nDetection: {index + 1}")
+            print(f"Detection confidence: {confidence:.2f}")
 
-    # Save cropped display
-    cv2.imwrite(
-        "ocr-output/cropped.jpg",
-        cropped
-    )
+            detection_output = (
+                image_output / f"detection_{index}"
+            )
+            detection_output.mkdir(
+                parents=True,
+                exist_ok=True
+            )
+
+            # Save original crop
+            crop_path = detection_output / "cropped.jpg"
+            cv2.imwrite(str(crop_path), crop)
+
+            # 4. Generate preprocessing variants
+            processed_images = preprocess_image(crop)
+
+            print("\nOCR RESULTS")
+            print("-" * 50)
+
+            # 5. Run Tesseract on each variant
+            for method, processed in processed_images.items():
+
+                result = recognize_text(processed)
+
+                print(f"Method: {method}")
+                print(f"Reading: {result['raw_text']}")
+                print(f"OCR confidence: {result['confidence']}")
+                print(
+                    f"Recognized parts: "
+                    f"{result['recognized_parts']}"
+                )
+                print("-" * 30)
+
+                # 6. Save processed image
+                output_path = (
+                    detection_output / f"{method}.jpg"
+                )
+
+                cv2.imwrite(
+                    str(output_path),
+                    processed
+                )
+
+        print(f"\nResults saved to: {image_output}")
 
 
 if __name__ == "__main__":

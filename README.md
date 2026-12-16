@@ -5,7 +5,7 @@ Backend API for **EleConSulit**, an ESP32-S3-CAM and OCR-based system for submet
 This repository contains:
 
 - the **FastAPI** server used by the mobile app, the admin web interface, and the ESP32-S3-CAM devices
-- the **OCR pipeline** (OpenCV + Tesseract) that turns meter images into kWh readings
+- the **OCR pipeline** (OpenCV + PaddleOCR) that turns meter images into kWh readings
 - the **forecasting** (Bayesian degree-day regression) and **billing** logic
 - the **database migrations** (Alembic) for PostgreSQL / Neon
 - the **ESP32-S3-CAM firmware** (PlatformIO, in `firmware/`)
@@ -21,6 +21,7 @@ The mobile app lives in a separate repository: [EleConSulit-Frontend](https://gi
 3. [Prerequisites](#prerequisites)
 4. [Getting Started (Docker, recommended)](#getting-started-docker-recommended)
 5. [Getting Started (without Docker)](#getting-started-without-docker)
+   - [PaddleOCR setup (CPU)](#paddleocr-setup-cpu)
 6. [Environment Variables](#environment-variables)
 7. [Database: Local Postgres and Neon](#database-local-postgres-and-neon)
 8. [Database Migrations (Alembic)](#database-migrations-alembic)
@@ -34,22 +35,22 @@ The mobile app lives in a separate repository: [EleConSulit-Frontend](https://gi
 
 ## Tech Stack
 
-| Area | Tool |
-| --- | --- |
-| Language | Python 3.12 |
-| Web framework | FastAPI + Uvicorn |
-| Database | PostgreSQL 16 (local, Docker) / Neon (hosted) |
-| ORM and migrations | SQLAlchemy 2 + Alembic |
-| Settings | pydantic-settings (reads `.env`) |
-| Auth | JWT (PyJWT) + bcrypt password hashing |
-| OCR | OpenCV (preprocessing) + Tesseract via pytesseract |
-| Forecasting | NumPy / pandas, Bayesian degree-day regression |
-| Weather data | Open-Meteo API (via httpx) |
-| Scheduled jobs | APScheduler (cutoff billing, daily notifications) |
-| Tests | pytest |
-| Containers | Docker + Docker Compose |
-| Hosting | Render (API), Neon (database) |
-| Firmware | Arduino framework + PlatformIO |
+| Area               | Tool                                              |
+| ------------------ | ------------------------------------------------- |
+| Language           | Python 3.12                                       |
+| Web framework      | FastAPI + Uvicorn                                 |
+| Database           | PostgreSQL 16 (local, Docker) / Neon (hosted)     |
+| ORM and migrations | SQLAlchemy 2 + Alembic                            |
+| Settings           | pydantic-settings (reads `.env`)                  |
+| Auth               | JWT (PyJWT) + bcrypt password hashing             |
+| OCR                | OpenCV (preprocessing) + PaddleOCR                |
+| Forecasting        | NumPy / pandas, Bayesian degree-day regression    |
+| Weather data       | Open-Meteo API (via httpx)                        |
+| Scheduled jobs     | APScheduler (cutoff billing, daily notifications) |
+| Tests              | pytest                                            |
+| Containers         | Docker + Docker Compose                           |
+| Hosting            | Render (API), Neon (database)                     |
+| Firmware           | Arduino framework + PlatformIO                    |
 
 ---
 
@@ -95,7 +96,8 @@ Install these once:
 - [Git](https://git-scm.com/)
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/) (recommended path)
 - [Python 3.12](https://www.python.org/downloads/) (needed for the non-Docker path and for running Alembic locally)
-- [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) (only for the non-Docker path; the Docker image already includes it)
+- PaddleOCR and PaddlePaddle (CPU setup instructions below)
+- [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) (only if using the legacy Tesseract OCR path)
 - [VS Code](https://code.visualstudio.com/) with the Python and PlatformIO extensions (PlatformIO only if you work on firmware)
 
 ---
@@ -121,11 +123,11 @@ docker compose exec api alembic upgrade head
 
 Then open:
 
-| URL | What it is |
-| --- | --- |
-| http://localhost:8000/health | Should return `{"status": "ok"}` |
-| http://localhost:8000/docs | Interactive API documentation (Swagger UI) |
-| http://localhost:8080 | Adminer. System: PostgreSQL, Server: `db`, User/Password/Database: `eleconsulit` |
+| URL                          | What it is                                                                       |
+| ---------------------------- | -------------------------------------------------------------------------------- |
+| http://localhost:8000/health | Should return `{"status": "ok"}`                                                 |
+| http://localhost:8000/docs   | Interactive API documentation (Swagger UI)                                       |
+| http://localhost:8080        | Adminer. System: PostgreSQL, Server: `db`, User/Password/Database: `eleconsulit` |
 
 Code in `app/` reloads automatically while the containers are running.
 
@@ -166,22 +168,44 @@ uvicorn app.main:app --reload
 If PowerShell blocks `Activate.ps1`, run once:
 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
 
+### OCR model and dataset files
+
+The trained model and OCR dataset are excluded from Git. Before running the OCR scripts, create these folders in the project root and place the model weights and dataset images at the expected paths:
+
+```text
+EleConSulit-Backend/
+├── trained-models/
+└── ocr-dataset/
+```
+
+Obtain the model weights and dataset from the project team. Both folders are listed in `.gitignore`, so their contents will not be committed.
+
+### PaddleOCR setup (CPU)
+
+Run these commands in the activated project virtual environment:
+
+```powershell
+python -m pip install paddleocr
+python -m pip install paddlepaddle==3.2.0 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+python -c "import paddle; print(paddle.__version__)"
+```
+
 ---
 
 ## Environment Variables
 
 Copy `.env.example` to `.env`. **Never commit `.env`.** It is already in `.gitignore`.
 
-| Variable | Example | Description |
-| --- | --- | --- |
-| `DATABASE_URL` | `postgresql+psycopg://user:pass@host/db?sslmode=require` | Database connection. Docker Compose overrides this with the local `db` container. |
-| `JWT_SECRET` | long random string | Signs login tokens. Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-| `ADMIN_EMAIL` | `admin@eleconsulit.local` | First system administrator account, created on startup if missing |
-| `ADMIN_PASSWORD` | strong password | Password of that admin account |
-| `OCR_CONFIDENCE_THRESHOLD` | `60` | Readings below this OCR confidence are flagged for review (validation rule 4) |
-| `CDD_REFERENCE_TEMP_C` | `24` | Reference temperature for cooling degree days |
-| `WEATHER_OFFLINE` | `false` | `true` skips Open-Meteo calls and uses cached temperatures (useful offline) |
-| `UPLOAD_DIR` | `uploads` | Folder where meter images are saved in development |
+| Variable                   | Example                                                  | Description                                                                                      |
+| -------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `DATABASE_URL`             | `postgresql+psycopg://user:pass@host/db?sslmode=require` | Database connection. Docker Compose overrides this with the local `db` container.                |
+| `JWT_SECRET`               | long random string                                       | Signs login tokens. Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `ADMIN_EMAIL`              | `admin@eleconsulit.local`                                | First system administrator account, created on startup if missing                                |
+| `ADMIN_PASSWORD`           | strong password                                          | Password of that admin account                                                                   |
+| `OCR_CONFIDENCE_THRESHOLD` | `60`                                                     | Readings below this OCR confidence are flagged for review (validation rule 4)                    |
+| `CDD_REFERENCE_TEMP_C`     | `24`                                                     | Reference temperature for cooling degree days                                                    |
+| `WEATHER_OFFLINE`          | `false`                                                  | `true` skips Open-Meteo calls and uses cached temperatures (useful offline)                      |
+| `UPLOAD_DIR`               | `uploads`                                                | Folder where meter images are saved in development                                               |
 
 When you add a new variable:
 
@@ -193,11 +217,11 @@ When you add a new variable:
 
 ## Database: Local Postgres and Neon
 
-| Environment | Database | Used for |
-| --- | --- | --- |
-| Local development | Postgres in Docker (`db` service) | Daily coding and testing |
-| Shared testing | Neon branch `dev` | Trying migrations and testing with the mobile app on real phones |
-| Pilot / production | Neon branch `main` | The deployed API on Render |
+| Environment        | Database                          | Used for                                                         |
+| ------------------ | --------------------------------- | ---------------------------------------------------------------- |
+| Local development  | Postgres in Docker (`db` service) | Daily coding and testing                                         |
+| Shared testing     | Neon branch `dev`                 | Trying migrations and testing with the mobile app on real phones |
+| Pilot / production | Neon branch `main`                | The deployed API on Render                                       |
 
 ### Setting up Neon
 
@@ -323,25 +347,25 @@ A task is done when:
 
 ## Troubleshooting
 
-| Problem | Fix |
-| --- | --- |
-| `Invalid requirement` during `pip install` | A line in `requirements*.txt` is not a valid requirement. Comments must start with `#`. |
-| `ModuleNotFoundError: app` when running Alembic | Run Alembic from the repository root, where `alembic.ini` is. |
-| Autogenerate creates an empty migration | The model is not imported in `app/models/__init__.py`. |
-| `port 5432 is already in use` | A local Postgres is running. Stop it, or change the left port in `docker-compose.yml` (for example `"5433:5432"`). |
-| `tesseract is not installed or it's not in your PATH` | Without Docker, install Tesseract and add its folder to PATH. |
-| Phone cannot reach the API | Use your computer's LAN IP (e.g. `http://192.168.1.10:8000`) in the frontend `.env`, not `localhost`. Phone and computer must be on the same Wi-Fi. Allow port 8000 through Windows Firewall. |
-| First Neon request is slow | Normal: Neon wakes from suspend. |
+| Problem                                               | Fix                                                                                                                                                                                           |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Invalid requirement` during `pip install`            | A line in `requirements*.txt` is not a valid requirement. Comments must start with `#`.                                                                                                       |
+| `ModuleNotFoundError: app` when running Alembic       | Run Alembic from the repository root, where `alembic.ini` is.                                                                                                                                 |
+| Autogenerate creates an empty migration               | The model is not imported in `app/models/__init__.py`.                                                                                                                                        |
+| `port 5432 is already in use`                         | A local Postgres is running. Stop it, or change the left port in `docker-compose.yml` (for example `"5433:5432"`).                                                                            |
+| `tesseract is not installed or it's not in your PATH` | Without Docker, install Tesseract and add its folder to PATH.                                                                                                                                 |
+| Phone cannot reach the API                            | Use your computer's LAN IP (e.g. `http://192.168.1.10:8000`) in the frontend `.env`, not `localhost`. Phone and computer must be on the same Wi-Fi. Allow port 8000 through Windows Firewall. |
+| First Neon request is slow                            | Normal: Neon wakes from suspend.                                                                                                                                                              |
 
 ---
 
 ## Team
 
-| Member | Scrum Role | Area |
-| --- | --- | --- |
-| Regine Therese Barte | Product Owner | Requirements, UI design, user acceptance testing |
-| Thelanny Maguillano | Scrum Master | Server, database, billing logic |
-| Prince Cedrik Herrera | Developer | ESP32-S3-CAM hardware, firmware, OCR |
-| Sean Ashton Regalado | Developer | Mobile application |
+| Member                | Scrum Role    | Area                                             |
+| --------------------- | ------------- | ------------------------------------------------ |
+| Regine Therese Barte  | Product Owner | Requirements, UI design, user acceptance testing |
+| Thelanny Maguillano   | Scrum Master  | Server, database, billing logic                  |
+| Prince Cedrik Herrera | Developer     | ESP32-S3-CAM hardware, firmware, OCR             |
+| Sean Ashton Regalado  | Developer     | Mobile application                               |
 
 Central Philippine University, Department of Software Engineering, Capstone 2026–2027.

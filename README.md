@@ -22,6 +22,7 @@ The mobile app lives in a separate repository: [EleConSulit-Frontend](https://gi
 4. [Getting Started (Docker, recommended)](#getting-started-docker-recommended)
 5. [Getting Started (without Docker)](#getting-started-without-docker)
    - [PaddleOCR setup (CPU)](#paddleocr-setup-cpu)
+   - [Run the OCR test](#run-the-ocr-test)
 6. [Environment Variables](#environment-variables)
 7. [Database: Local Postgres and Neon](#database-local-postgres-and-neon)
 8. [Database Migrations (Alembic)](#database-migrations-alembic)
@@ -189,6 +190,16 @@ python -m pip install paddleocr
 python -m pip install paddlepaddle==3.2.0 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
 python -c "import paddle; print(paddle.__version__)"
 ```
+
+### Run the OCR test
+
+With the project virtual environment activated and the model weights and dataset in place, run this from the repository root:
+
+```powershell
+python -m scripts.test_ocr
+```
+
+The script tests the first five images in `ocr-dataset\EleConSulit Meter Display Detect.v1i.yolov8\images\digital` and saves detected crops and processed images under `runs\ocr`. You can change digital to analog in the path to test the analog dataset.
 
 ---
 

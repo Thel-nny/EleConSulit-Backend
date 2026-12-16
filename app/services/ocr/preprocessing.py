@@ -1,7 +1,4 @@
-
 import cv2
-import numpy as np
-
 
 def load_image(image_path: str):
     """Load an image from the specified path."""
@@ -18,30 +15,34 @@ def load_image(image_path: str):
 
 def crop_roi(image, roi: tuple):
     """
-    Crop the meter display.
+    Crop the numerical portion of the detected meter display.
 
-    roi = (x, y, width, height)
+    ROI = (x, y, width, height)
+
+    Automatically clamps coordinates to image boundaries.
     """
 
     x, y, width, height = roi
 
     image_height, image_width = image.shape[:2]
 
-    if (
-        x < 0 or y < 0
-        or width <= 0 or height <= 0
-        or x + width > image_width
-        or y + height > image_height
-    ):
-        raise ValueError("ROI coordinates are invalid.")
+    # Clamp starting coordinates
+    x1 = max(0, min(x, image_width))
+    y1 = max(0, min(y, image_height))
 
-    cropped = image[
-        y:y + height,
-        x:x + width
-    ]
+    # Clamp ending coordinates
+    x2 = max(0, min(x + width, image_width))
+    y2 = max(0, min(y + height, image_height))
 
-    return cropped
+    # Check if the resulting crop is valid
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError(
+            f"Invalid ROI after clamping. "
+            f"Image dimensions: {image_width}x{image_height}, "
+            f"ROI: {roi}"
+        )
 
+    return image[y1:y2, x1:x2].copy()
 
 def preprocess_image(image):
     """Generate different processed versions of the meter display."""

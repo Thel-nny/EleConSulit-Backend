@@ -5,6 +5,7 @@ import numpy as np
 import supervision as sv
 
 from rfdetr import RFDETRSmall
+from app.services.ocr.preprocessing import crop_roi
 
 
 # Project directories

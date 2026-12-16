@@ -1,58 +1,68 @@
-import pytesseract
-from pytesseract import Output
+import cv2
+import re
+import numpy as np
+from paddleocr import PaddleOCR
 
 
-def configure_tesseract():
-    """Configure the Tesseract executable."""
+# Initialize once and reuse.
+ocr = PaddleOCR(
+    use_doc_orientation_classify=False,
+    use_doc_unwarping=False,
+    use_textline_orientation=False,
+    device="cpu",
+)
 
-    # Uncomment and configure this for Windows
-    pytesseract.pytesseract.tesseract_cmd = (
-        r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-    )
 
+def recognize_text_paddle(image):
+    """
+    Recognize numerical meter readings using PaddleOCR.
+    Accepts grayscale, binary, or BGR images.
+    """
 
-def recognize_text(image, psm: int = 13):
-    """Extract numerical text and confidence information."""
+    # Convert grayscale images to 3-channel BGR.
+    if len(image.shape) == 2:
+        image = cv2.cvtColor(
+            image,
+            cv2.COLOR_GRAY2BGR
+        )
 
-    config = (
-        f"--oem 3 --psm {psm} "
-        "-c tessedit_char_whitelist=0123456789."
-    )
+    # Handle images with a single channel.
+    elif len(image.shape) == 3 and image.shape[2] == 1:
+        image = cv2.cvtColor(
+            image,
+            cv2.COLOR_GRAY2BGR
+        )
 
-    data = pytesseract.image_to_data(
-        image,
-        config=config,
-        output_type=Output.DICT
-    )
+    results = ocr.predict(image)
 
-    recognized_text = []
+    recognized_parts = []
     confidences = []
 
+    for result in results:
+        texts = result.get("rec_texts", [])
+        scores = result.get("rec_scores", [])
 
-    for text, confidence in zip(
-        data["text"],
-        data["conf"]
-    ):
-        text = text.strip()
+        for text, score in zip(texts, scores):
 
-        try:
-            confidence = float(confidence)
-        except (ValueError, TypeError):
-            continue
+            cleaned = re.sub(
+                r"[^0-9.]",
+                "",
+                str(text)
+            )
 
-        if text and confidence >= 0:
-            recognized_text.append(text)
-            confidences.append(confidence)
+            if cleaned:
+                recognized_parts.append(cleaned)
+                confidences.append(float(score))
 
-    raw_text = "".join(recognized_text)
+    raw_text = "".join(recognized_parts)
 
     average_confidence = (
-        sum(confidences) / len(confidences)
+        sum(confidences) / len(confidences) * 100
         if confidences else 0.0
     )
 
     return {
         "raw_text": raw_text,
         "confidence": round(average_confidence, 2),
-        "recognized_parts": recognized_text
+        "recognized_parts": recognized_parts
     }

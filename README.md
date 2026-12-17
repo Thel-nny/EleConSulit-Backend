@@ -8,7 +8,7 @@ This repository contains:
 - the **database models and migrations** (SQLAlchemy + Alembic) for PostgreSQL / Neon
 - accounts and security: sign-in, sign-up with emailed codes, password reset by email or SMS, role-based access
 - room join codes (QR), tenant join requests, readings, summaries, bills, and private payment proofs
-- planned: the **OCR pipeline** (OpenCV + Tesseract), **forecasting** (Bayesian degree-day regression), and scheduled billing jobs
+- planned: the **OCR pipeline** (OpenCV + PaddleOCR), **forecasting** (Bayesian degree-day regression), and scheduled billing jobs
 
 The mobile app lives in a separate repository: [EleConSulit-Frontend](https://github.com/Thel-nny/EleConSulit-Frontend).
 
@@ -26,10 +26,13 @@ The mobile app lives in a separate repository: [EleConSulit-Frontend](https://gi
 8. [Database: Local Postgres and Neon](#database-local-postgres-and-neon)
 9. [Database Migrations (Alembic)](#database-migrations-alembic)
 10. [Running Tests](#running-tests)
-11. [Firmware (ESP32-S3-CAM)](#firmware-esp32-s3-cam)
-12. [Team Workflow](#team-workflow)
-13. [Troubleshooting](#troubleshooting)
-14. [Team](#team)
+11. [OCR Model and Dataset Files](#ocr-model-and-dataset-files)
+12. [PaddleOCR Setup (CPU)](#paddleocr-setup-cpu)
+13. [Run the OCR Test](#run-the-ocr-test)
+14. [Firmware (ESP32-S3-CAM)](#firmware-esp32-s3-cam)
+15. [Team Workflow](#team-workflow)
+16. [Troubleshooting](#troubleshooting)
+17. [Team](#team)
 
 ---
 
@@ -228,7 +231,7 @@ With Docker only (no `.venv`), prefix any of them with `docker compose exec api`
 | Settings           | pydantic-settings (reads `.env`)                   |
 | Auth               | JWT (PyJWT) + bcrypt password hashing              |
 | Email / SMS codes  | SMTP (e.g. Gmail) / Semaphore                      |
-| OCR                | OpenCV (preprocessing) + Tesseract via pytesseract |
+| OCR                | OpenCV (preprocessing) + PaddleOCR                 |
 | Forecasting        | NumPy, Bayesian degree-day regression              |
 | Weather data       | Open-Meteo API (via httpx)                         |
 | Scheduled jobs     | APScheduler (cutoff billing, daily notifications)  |
@@ -365,6 +368,40 @@ Billing tests must compare the computed bill with a manual computation using the
 
 ---
 
+## OCR Model and Dataset Files
+
+The trained model and OCR dataset are excluded from Git. Before running the OCR scripts, create these folders in the project root and place the model weights and dataset images at the expected paths:
+
+```text
+EleConSulit-Backend/
+├── trained-models/
+└── ocr-dataset/
+```
+
+Obtain the model weights and dataset from the project team. Both folders are listed in `.gitignore`, so their contents will not be committed.
+
+## PaddleOCR Setup (CPU)
+
+Run these commands in the activated project virtual environment:
+
+```powershell
+python -m pip install paddleocr
+python -m pip install paddlepaddle==3.2.0 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+python -c "import paddle; print(paddle.__version__)"
+```
+
+## Run the OCR Test
+
+With the project virtual environment activated and the model weights and dataset in place, run this from the repository root:
+
+```powershell
+python -m scripts.test_ocr
+```
+
+The script tests the first five images in `ocr-dataset\EleConSulit Meter Display Detect.v1i.yolov8\images\digital` and saves detected crops and processed images under `runs\ocr`. To test the analog dataset instead, change `digital` to `analog` in the image directory path in `scripts\test_ocr.py`.
+
+---
+
 ## Firmware (ESP32-S3-CAM)
 
 The firmware is a PlatformIO project in `firmware/`. **It is not in this repository yet**; ask Prince for the current copy until it is committed.
@@ -430,7 +467,7 @@ A task is done when:
 | Login returns 401 for demo accounts                                         | Run `python -m app.devtools.seed`.                                                                                                                                                                     |
 | Login returns 429                                                           | Too many wrong passwords for that email. Wait 15 minutes.                                                                                                                                              |
 | `make_room_qr`: `Refusing to run`                                           | It only works with `ENVIRONMENT=development`.                                                                                                                                                          |
-| `tesseract is not installed or it's not in your PATH`                       | Without Docker, install Tesseract and add its folder to PATH.                                                                                                                                          |
+| PaddleOCR setup or import fails                                             | In the activated project virtual environment, follow [PaddleOCR Setup (CPU)](#paddleocr-setup-cpu) and verify PaddlePaddle with `python -c "import paddle; print(paddle.__version__)"`.                |
 | Phone cannot reach the API                                                  | Use your computer's LAN IP (e.g. `http://192.168.1.10:8000`) in the frontend `.env`, not `localhost`. Phone and computer must be on the same Wi-Fi. Allow port 8000 through Windows Defender Firewall. |
 | First Neon request is slow                                                  | Normal: Neon wakes from suspend.                                                                                                                                                                       |
 

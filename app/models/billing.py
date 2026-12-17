@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Integer,
     Numeric,
     SmallInteger,
     String,
@@ -110,4 +111,26 @@ class Bill(Base):
     )
     due_date: Mapped[date | None] = mapped_column(Date)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PaymentProof(Base):
+    """A photo or PDF the tenant uploads to show they paid a bill.
+
+    The file is stored privately under settings.upload_dir (never served as a static
+    file) under a random name. It can only be downloaded through a short-lived signed
+    link, which only the bill's tenant and the property's landlord can get (never an
+    administrator). See app/services/payment_proofs.py.
+    """
+
+    __tablename__ = "payment_proofs"
+
+    proof_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    # RESTRICT: proof of payment must not disappear with something else.
+    bill_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("bills.bill_id", ondelete="RESTRICT"), index=True)
+    uploaded_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.user_id", ondelete="RESTRICT"))
+    # Path inside settings.upload_dir, e.g. "payment_proofs/<uuid>.jpg". Never sent to clients.
+    storage_key: Mapped[str] = mapped_column(String(255), unique=True)
+    content_type: Mapped[str] = mapped_column(String(50))
+    size_bytes: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

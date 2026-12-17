@@ -1,0 +1,102 @@
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+# Decimals are sent as JSON strings, datetimes as ISO 8601 in UTC (same as units.py).
+
+
+class PreviousReading(BaseModel):
+    reading_kwh: Decimal
+    captured_at: datetime
+
+
+class AdminReadingOut(BaseModel):
+    id: uuid.UUID
+    status: str
+    source: str
+    reading_kwh: Decimal | None  # the OCR value; null when OCR read nothing
+    ocr_confidence: Decimal | None
+    flag_reason: str | None
+    captured_at: datetime
+    received_at: datetime
+    unit_id: uuid.UUID
+    unit_name: str
+    property_name: str
+    device_serial: str | None
+    meter_digits: int | None
+    has_image: bool
+    previous_valid: PreviousReading | None  # latest ACCEPTED reading captured before this one
+
+
+class HistoryEntry(BaseModel):
+    id: uuid.UUID
+    status: str
+    reading_kwh: Decimal | None
+    captured_at: datetime
+
+
+class AdminReadingDetail(AdminReadingOut):
+    history: list[HistoryEntry]  # newest first, up to and including this reading
+
+
+class ReviewIn(BaseModel):
+    decision: Literal["APPROVE", "CORRECT", "REJECT"]
+    reason: str = Field(min_length=1, max_length=255)
+    corrected_kwh: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=3)
+
+    @field_validator("reason")
+    @classmethod
+    def reason_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Enter a reason for this decision")
+        return value
+
+
+class ReviewOut(BaseModel):
+    reading: AdminReadingOut
+    audit_log_id: uuid.UUID
+
+
+class RateOut(BaseModel):
+    id: uuid.UUID
+    provider: str
+    rate_per_kwh: Decimal
+    effective_from: date
+    effective_to: date | None
+    updated_by_email: str
+    created_at: datetime
+
+
+class RateIn(BaseModel):
+    provider: str = Field(min_length=1, max_length=80)
+    rate_per_kwh: Decimal = Field(gt=0, max_digits=12, decimal_places=4)
+    effective_from: date
+    reason: str | None = Field(default=None, max_length=255)
+
+
+class AuditLogOut(BaseModel):
+    id: uuid.UUID
+    action: str
+    entity_type: str
+    entity_id: uuid.UUID
+    user_email: str | None  # null for actions done by the system
+    old_value: dict[str, Any] | None
+    new_value: dict[str, Any] | None
+    reason: str | None
+    created_at: datetime
+
+
+class AdminDeviceOut(BaseModel):
+    id: uuid.UUID
+    serial_number: str
+    unit_id: uuid.UUID | None  # null while unpaired
+    unit_name: str | None
+    property_name: str | None
+    firmware_version: str | None
+    key_revoked: bool
+    last_seen_at: datetime | None
+    last_upload_at: datetime | None  # received_at of its newest reading

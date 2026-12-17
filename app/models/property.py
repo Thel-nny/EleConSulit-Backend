@@ -50,6 +50,11 @@ class Room(Base):
         ForeignKey("properties.property_id", ondelete="CASCADE"), index=True
     )
     name: Mapped[str] = mapped_column(String(60))
+    # The QR sticker on the room's submeter. Only the HMAC of the code is stored.
+    # The sticker only says WHICH room; a tenant still needs the landlord's approval
+    # (JoinRequest) to get access. Replacing the code makes the old sticker useless.
+    join_code_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    join_code_set_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     property: Mapped[Property] = relationship(back_populates="rooms")

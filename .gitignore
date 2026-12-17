@@ -13,3 +13,6 @@ ocr-dataset/
 ocr-output/
 runs/
 trained-models/
+
+# Test QR made by app.devtools.make_room_qr
+dev-*.png

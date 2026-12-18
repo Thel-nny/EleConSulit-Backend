@@ -69,7 +69,6 @@ class JoinRequest(Base):
 
     __tablename__ = "join_requests"
     __table_args__ = (
-        # At most one PENDING request per tenant per room (scanning twice is harmless).
         Index(
             "uq_join_requests_pending",
             "tenant_id",

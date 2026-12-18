@@ -36,7 +36,6 @@ class ReadingStatus(str, enum.Enum):
 class MeterReading(Base):
     __tablename__ = "meter_readings"
     __table_args__ = (
-        # A re-sent upload must not create a second reading (risk R3.7.31).
         UniqueConstraint("submeter_id", "captured_at"),
         Index("ix_meter_readings_submeter_status_captured", "submeter_id", "status", "captured_at"),
     )
@@ -45,7 +44,6 @@ class MeterReading(Base):
     submeter_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("submeters.submeter_id", ondelete="CASCADE")
     )
-    # Null for fallback-photo and manual readings. SET NULL keeps the reading if a device is deleted.
     device_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("devices.device_id", ondelete="SET NULL"), index=True
     )
@@ -63,7 +61,7 @@ class MeterReading(Base):
     captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))  # device/phone clock
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
-    )  # server clock (R3.7.14)
+    )  
 
 
 class ForecastStatus(str, enum.Enum):
@@ -88,7 +86,6 @@ class Forecast(Base):
     )
     consumption_to_date_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
     projected_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
-    # Always shown as a range in the app, never as a single final amount.
     projected_cost_mean: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     projected_cost_low: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     projected_cost_high: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))

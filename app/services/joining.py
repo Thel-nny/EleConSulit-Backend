@@ -20,7 +20,6 @@ from app.services.access import room_access_filter
 
 
 def invalid_code() -> HTTPException:
-    # One message for every failure, so the response does not reveal why.
     return HTTPException(status.HTTP_404_NOT_FOUND, "We couldn't find a room with that code")
 
 

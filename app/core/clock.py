@@ -3,9 +3,6 @@ from typing import Annotated
 
 from fastapi import Depends
 
-# The Philippines has no daylight saving time, so a fixed UTC+8 offset is exact.
-# The database and API always use UTC; Manila time is only used to decide
-# "today" (midnight-to-midnight local) for consumption and tenancy dates.
 MANILA = timezone(timedelta(hours=8), "Asia/Manila")
 
 

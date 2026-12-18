@@ -8,7 +8,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
 
-# JSONB on Postgres (queryable), plain JSON on SQLite (tests).
 JsonB = JSON().with_variant(JSONB(), "postgresql")
 
 

@@ -58,9 +58,9 @@ def main() -> None:
     except ImportError:
         print('  PNG not saved: Pillow is missing. Run  pip install "qrcode[pil]".\n')
     try:
-        qr.print_ascii(invert=True)  # also scannable straight from a dark terminal
+        qr.print_ascii(invert=True)  
     except UnicodeEncodeError:
-        pass  # older Windows consoles cannot draw the blocks; the PNG is enough
+        pass 
 
 
 if __name__ == "__main__":

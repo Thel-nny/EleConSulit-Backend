@@ -20,7 +20,6 @@ class Settings(BaseSettings):
     email_backend: Literal["console", "smtp"] = "console"
     smtp_host: str = ""
     smtp_port: int = 587
-    # starttls: port 587 (Gmail, Outlook, Brevo). ssl: port 465. none: local test servers only.
     smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
     smtp_user: str = ""
     smtp_password: str = ""
@@ -28,7 +27,6 @@ class Settings(BaseSettings):
 
     sms_backend: Literal["console", "semaphore"] = "console"
     semaphore_api_key: str = ""
-    # Must be a sender name approved in your Semaphore account; empty uses Semaphore's default.
     sms_sender_name: str = ""
 
     def delivery_problems(self) -> list[str]:
@@ -48,7 +46,6 @@ class Settings(BaseSettings):
 
     admin_email: str
     admin_password: str
-    # Demo accounts, seeded only in development. Use real inboxes to receive their codes.
     demo_landlord_email: str = "landlord@demo.local"
     demo_tenant_email: str = "tenant@demo.local"
 
@@ -56,7 +53,6 @@ class Settings(BaseSettings):
     ocr_confidence_threshold: float = 60
     cdd_reference_temp_c: float = 24
     weather_offline: bool = False
-    # The latest accepted reading is "stale" after this long (device offline, or readings flagged).
     reading_stale_after_minutes: int = 180
 
 

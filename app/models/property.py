@@ -77,7 +77,6 @@ class Submeter(Base):
     meter_type: Mapped[MeterType] = mapped_column(
         Enum(MeterType, native_enum=False, length=20, create_constraint=True, name="meter_type")
     )
-    # Used by reading validation rules 1 and 3 (manuscript Section 3.7.2).
     num_digits: Mapped[int] = mapped_column(SmallInteger)
     decimal_places: Mapped[int] = mapped_column(SmallInteger, default=0)
     max_load_kw: Mapped[Decimal] = mapped_column(Numeric(6, 2))

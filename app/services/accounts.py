@@ -18,7 +18,6 @@ from app.models import EmailVerification, MobileVerification, PasswordReset, Rol
 EMAIL_CODE_TTL = timedelta(minutes=15)
 MAX_EMAIL_CODE_ATTEMPTS = 5
 RESEND_COOLDOWN = timedelta(seconds=60)
-# Each text message costs money, so a user can ask for only this many a day.
 MAX_MOBILE_CODES_PER_DAY = 5
 
 
@@ -83,9 +82,6 @@ def create_account(
     return user
 
 
-# ---- 6-digit emailed codes -------------------------------------------------------------
-# One set of rules for both kinds (sign-up verification and password reset), each in
-# its own table so asking for one kind never cancels the other.
 
 CodeTable = type[EmailVerification] | type[PasswordReset] | type[MobileVerification]
 
@@ -93,7 +89,7 @@ CodeTable = type[EmailVerification] | type[PasswordReset] | type[MobileVerificat
 class CodeCheck(enum.Enum):
     OK = "ok"
     WRONG = "wrong"
-    EXPIRED = "expired"  # also: no code was ever sent
+    EXPIRED = "expired"
     TOO_MANY_TRIES = "too_many_tries"
 
 
@@ -150,7 +146,6 @@ def _check_code_row(db: Session, table: CodeTable, user: User, code: str, now: d
     if pending.attempts >= MAX_EMAIL_CODE_ATTEMPTS:
         return CodeCheck.TOO_MANY_TRIES, None
 
-    # Count the try before comparing, so guesses are limited even if a request fails later.
     pending.attempts += 1
     if not verify_code(code, pending.code_hash):
         return CodeCheck.WRONG, None
@@ -159,7 +154,6 @@ def _check_code_row(db: Session, table: CodeTable, user: User, code: str, now: d
     return CodeCheck.OK, pending
 
 
-# ---- Sign-up: verifying the email address ---------------------------------------------
 
 
 def issue_email_code(db: Session, user: User, now: datetime) -> str:
@@ -217,7 +211,6 @@ def set_new_password(user: User, password: str, now: datetime, *, proved_email: 
     except ValueError:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Password is too long") from None
     user.password_changed_at = datetime.now(timezone.utc)
-    # A code that reached their inbox proves the address is real (a texted one doesn't).
     if proved_email and user.email_verified_at is None:
         user.email_verified_at = now
 

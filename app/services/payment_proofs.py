@@ -97,7 +97,6 @@ def delete_quietly(storage_key: str) -> None:
 
 
 def _link_key() -> bytes:
-    # A key of its own, derived from JWT_SECRET: link tokens and login tokens can't be swapped.
     return hmac.new(settings.jwt_secret.encode(), _LINK_PURPOSE.encode(), hashlib.sha256).digest()
 
 
@@ -122,7 +121,6 @@ def read_link_token(token: str, proof_id: uuid.UUID, now: datetime) -> uuid.UUID
         )
         if claims["purpose"] != _LINK_PURPOSE or claims["proof"] != str(proof_id):
             return None
-        # Checked here, not by PyJWT, so tests can move the clock (the Now dependency).
         if datetime.fromtimestamp(int(claims["exp"]), timezone.utc) <= now:
             return None
         return uuid.UUID(claims["user"])

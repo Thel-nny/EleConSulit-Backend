@@ -92,7 +92,6 @@ def _demo_property(db: Session, landlord: User, tenant: User) -> None:
 
     db.add(TenantAssignment(tenant_id=tenant.user_id, room_id=room.room_id, start_date=month_start))
 
-    # One accepted reading per day this month, about 4 kWh/day, plus one just now.
     kwh = Decimal("1000.000")
     for days_ago in range((today - month_start).days, 0, -1):
         kwh += Decimal("4.2")

@@ -126,7 +126,6 @@ def review_reading(
     db: Session, admin: User, reading_id: uuid.UUID, body: ReviewIn
 ) -> tuple[MeterReading, AuditLog]:
     """Applies one decision. Does not commit: the caller commits."""
-    # Lock the row so two admins cannot review the same reading at once.
     reading = db.scalar(
         select(MeterReading).where(MeterReading.reading_id == reading_id).with_for_update()
     )

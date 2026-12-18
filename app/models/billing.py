@@ -39,15 +39,13 @@ class BillingPeriod(Base):
     )
     start_date: Mapped[date] = mapped_column(Date)
     end_date: Mapped[date] = mapped_column(Date)
-    # Entered by the landlord from the utility's bill for the whole property.
     main_bill_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     main_meter_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
     main_bill_photo_url: Mapped[str | None] = mapped_column(String(255))  # R3.7.59
-    # main_bill_amount / main_meter_kwh once entered; until then bills use utility_rates.
     effective_rate_per_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
     utility_rate_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("utility_rates.rate_id", ondelete="RESTRICT")
-    )  # the admin rate used when no main bill was entered
+    )  
     status: Mapped[BillingPeriodStatus] = mapped_column(
         Enum(BillingPeriodStatus, native_enum=False, length=20, create_constraint=True, name="billing_period_status"),
         default=BillingPeriodStatus.OPEN,
@@ -126,10 +124,8 @@ class PaymentProof(Base):
     __tablename__ = "payment_proofs"
 
     proof_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    # RESTRICT: proof of payment must not disappear with something else.
     bill_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("bills.bill_id", ondelete="RESTRICT"), index=True)
     uploaded_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.user_id", ondelete="RESTRICT"))
-    # Path inside settings.upload_dir, e.g. "payment_proofs/<uuid>.jpg". Never sent to clients.
     storage_key: Mapped[str] = mapped_column(String(255), unique=True)
     content_type: Mapped[str] = mapped_column(String(50))
     size_bytes: Mapped[int] = mapped_column(Integer)

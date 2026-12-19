@@ -2,7 +2,6 @@
 fastapi==0.165.0
 uvicorn[standard]==0.55.0
 SQLAlchemy==2.1.9
-supervision==0.29.0
 psycopg[binary]==3.3.9
 pydantic-settings==2.16.3
 PyJWT==2.15.1
@@ -10,7 +9,13 @@ bcrypt==5.0.0
 python-multipart==0.0.34
 opencv-python-headless==5.1.0.95
 pytesseract==0.3.13
-numpy==2.5.5
+numpy==2.3.5
 httpx==0.29.0
 APScheduler==3.11.3
 alembic==1.20.1
+supervision==0.34.0
+Pillow==13.0.0
+paddleocr==3.8.0
+paddlepaddle==3.2.0
+rfdetr==1.13.2
+huggingface_hub==2.8.0

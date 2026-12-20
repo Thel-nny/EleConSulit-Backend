@@ -1,16 +1,22 @@
 import cv2
 import re
-import numpy as np
-from paddleocr import PaddleOCR
+from functools import lru_cache
+from threading import Lock
 
 
-# Initialize once and reuse.
-ocr = PaddleOCR(
-    use_doc_orientation_classify=False,
-    use_doc_unwarping=False,
-    use_textline_orientation=False,
-    device="cpu",
-)
+_ocr_lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def _load_ocr():
+    from paddleocr import PaddleOCR
+
+    return PaddleOCR(
+        use_doc_orientation_classify=False,
+        use_doc_unwarping=False,
+        use_textline_orientation=False,
+        device="cpu",
+    )
 
 
 def recognize_text_paddle(image):
@@ -33,7 +39,8 @@ def recognize_text_paddle(image):
             cv2.COLOR_GRAY2BGR
         )
 
-    results = ocr.predict(image)
+    with _ocr_lock:
+        results = _load_ocr().predict(image)
 
     recognized_parts = []
     confidences = []

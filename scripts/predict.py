@@ -1,12 +1,8 @@
 
 from pathlib import Path
+from functools import lru_cache
 import cv2
 import numpy as np
-import supervision as sv
-
-from rfdetr import RFDETRSmall
-from app.services.ocr.preprocessing import crop_roi
-
 
 # Project directories
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,21 +16,15 @@ WEIGHTS = (
 )
 
 OUTPUT_DIR = ROOT / "runs" / "rfdetr" / "predictions"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 
-# Load trained RF-DETR Small
-print("Loading RF-DETR Small...")
+@lru_cache(maxsize=1)
+def _load_model():
+    from rfdetr import RFDETRSmall
 
-if not WEIGHTS.exists():
-    raise FileNotFoundError(f"Model weights not found: {WEIGHTS}")
-
-model = RFDETRSmall.from_checkpoint(
-    str(WEIGHTS),
-    device="cpu"
-)
-
-print("Model loaded successfully!")
+    if not WEIGHTS.is_file():
+        raise FileNotFoundError(f"Model weights not found: {WEIGHTS}")
+    return RFDETRSmall.from_checkpoint(str(WEIGHTS), device="cpu")
 
 
 def _crop_detections(image, detections):
@@ -82,7 +72,7 @@ def detect_and_crop(image, threshold: float = 0.5):
         bounding box, and detection index.
     """
 
-    detections = model.predict(
+    detections = _load_model().predict(
         image,
         threshold=threshold
     )
@@ -90,73 +80,77 @@ def detect_and_crop(image, threshold: float = 0.5):
     return _crop_detections(image, detections)
 
 
-def predict(image_path: str, threshold: float = 0.5):
-    """Detect displays, save annotations and crops."""
+# def predict(image_path: str, threshold: float = 0.5):
+#     """Detect displays, save annotations and crops."""
 
-    image_path = Path(image_path)
+#     image_path = Path(image_path)
 
-    if not image_path.exists():
-        raise FileNotFoundError(f"Image not found: {image_path}")
+#     if not image_path.exists():
+#         raise FileNotFoundError(f"Image not found: {image_path}")
 
-    image = cv2.imread(str(image_path))
+#     image = cv2.imread(str(image_path))
 
-    if image is None:
-        raise ValueError(f"Unable to read image: {image_path}")
+#     if image is None:
+#         raise ValueError(f"Unable to read image: {image_path}")
 
-    # Run detection once
-    detections = model.predict(
-        image,
-        threshold=threshold
-    )
+#     # Run detection once
+#     detections = _load_model().predict(
+#         image,
+#         threshold=threshold
+#     )
 
-    results = _crop_detections(image, detections)
+#     results = _crop_detections(image, detections)
 
-    print("\nDetection results:")
-    print("Number of detections:", len(results))
+#     print("\nDetection results:")
+#     print("Number of detections:", len(results))
 
-    if not results:
-        print("No display detected.")
-        return []
+#     if not results:
+#         print("No display detected.")
+#         return []
 
-    # Annotate using the same detection result
-    annotated = sv.BoxAnnotator().annotate(
-        scene=image.copy(),
-        detections=detections
-    )
+#     import supervision as sv
 
-    annotated_path = (
-        OUTPUT_DIR / f"{image_path.stem}_detected.jpg"
-    )
+#     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    cv2.imwrite(str(annotated_path), annotated)
+#     # Annotate using the same detection result
+#     annotated = sv.BoxAnnotator().annotate(
+#         scene=image.copy(),
+#         detections=detections
+#     )
 
-    print("Annotated image saved:", annotated_path)
+#     annotated_path = (
+#         OUTPUT_DIR / f"{image_path.stem}_detected.jpg"
+#     )
 
-    # Save individual crops
-    for result in results:
-        index = result["index"]
+#     cv2.imwrite(str(annotated_path), annotated)
 
-        crop_path = (
-            OUTPUT_DIR
-            / f"{image_path.stem}_crop_{index}.jpg"
-        )
+#     print("Annotated image saved:", annotated_path)
 
-        cv2.imwrite(str(crop_path), result["crop"])
+#     # Save individual crops
+#     for result in results:
+#         index = result["index"]
 
-        print(f"\nDetection {index + 1}")
-        print(f"Confidence: {result['confidence']:.4f}")
-        print(f"Bounding box: {result['bbox']}")
-        print("Crop saved:", crop_path)
+#         crop_path = (
+#             OUTPUT_DIR
+#             / f"{image_path.stem}_crop_{index}.jpg"
+#         )
 
-    return results
+#         cv2.imwrite(str(crop_path), result["crop"])
+
+#         print(f"\nDetection {index + 1}")
+#         print(f"Confidence: {result['confidence']:.4f}")
+#         print(f"Bounding box: {result['bbox']}")
+#         print("Crop saved:", crop_path)
+
+#     return results
 
 
-if __name__ == "__main__":
+# if __name__ == "__main__":
 
-    predict(
-        ROOT / "ocr-dataset" / "digital-static" / "Mtr12_jpg.jpg"
-    )
+#     predict(
+#         ROOT / "ocr-dataset" / "digital-static" / "Mtr12_jpg.jpg"
+#     )
 
-    predict(
-        ROOT / "ocr-dataset" / "digital-wheel" / "img12_jpeg.jpg"
-    )
+#     predict(
+#         ROOT / "ocr-dataset" / "digital-wheel" / "img12_jpeg.jpg"
+#     )

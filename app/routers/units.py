@@ -1,14 +1,29 @@
 import uuid
 from datetime import date, timedelta
+from decimal import Decimal
 
+import httpx
+import pandas as pd
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select
 
-from app.core.clock import Now, as_utc, manila_today
+from app.core.clock import Now, as_utc, manila_day_start, manila_today
+from app.core.config import settings
 from app.core.deps import DbSession, VerifiedUser
 from app.models import MeterReading, ReadingStatus, Role
-from app.schemas.units import ReadingOut, ReadingsPage, UnitOut, UnitSummary
+from app.schemas.units import (
+    ReadingOut,
+    ReadingsPage,
+    UnitConsumptionForecast,
+    UnitOut,
+    UnitSummary,
+)
 from app.services.access import get_room_for_user, list_rooms_for_user, readings_visible_from
+from app.services.forecasting.consumption import calculate_daily_consumption
+from app.services.forecasting.predictor import (
+    InsufficientForecastData,
+    forecast_unit_consumption,
+)
 from app.services.summary import build_summary, manila_day_start_of
 
 router = APIRouter(prefix="/v1/units", tags=["units"])
@@ -16,6 +31,31 @@ router = APIRouter(prefix="/v1/units", tags=["units"])
 DEFAULT_DAYS = 30
 MAX_DAYS = 366
 MAX_READINGS = 5000
+FORECAST_HISTORY_DAYS = 365
+
+
+def _month_end(day: date) -> date:
+    if day.month == 12:
+        next_month = date(day.year + 1, 1, 1)
+    else:
+        next_month = date(day.year, day.month + 1, 1)
+    return next_month - timedelta(days=1)
+
+
+def _insufficient_forecast(
+    period_start: date, period_end: date, consumption_to_date: Decimal | None = None
+) -> UnitConsumptionForecast:
+    return UnitConsumptionForecast(
+        status="insufficient_data",
+        period_start=period_start,
+        period_end=period_end,
+        consumption_to_date_kwh=consumption_to_date,
+        projected_remaining_kwh=None,
+        projected_total_kwh=None,
+        projected_total_lower_kwh=None,
+        projected_total_upper_kwh=None,
+        weather_fallback_days=0,
+    )
 
 
 @router.get("", response_model=list[UnitOut])
@@ -32,6 +72,104 @@ def unit_summary(unit_id: uuid.UUID, user: VerifiedUser, db: DbSession, now: Now
     today = manila_today(now)
     room = get_room_for_user(db, user, unit_id, today)  # 404 if not theirs
     return build_summary(db, room, now, since=readings_visible_from(db, user, room, today))
+
+
+@router.get("/{unit_id}/forecast", response_model=UnitConsumptionForecast)
+async def unit_forecast(
+    unit_id: uuid.UUID, user: VerifiedUser, db: DbSession, now: Now
+) -> UnitConsumptionForecast:
+    """Forecast this unit's calendar-month consumption using a Bayesian degree-day model."""
+    today = manila_today(now)
+    room = get_room_for_user(db, user, unit_id, today)
+    period_start = date(today.year, today.month, 1)
+    period_end = _month_end(today)
+    visible_from = readings_visible_from(db, user, room, today)
+    if visible_from is not None:
+        period_start = max(period_start, visible_from)
+
+    if settings.weather_offline:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Forecasting is unavailable while weather data is offline",
+        )
+
+    submeter = room.submeter
+    if (
+        submeter is None
+        or room.property.latitude is None
+        or room.property.longitude is None
+    ):
+        return _insufficient_forecast(period_start, period_end)
+
+    history_start = max(
+        today - timedelta(days=FORECAST_HISTORY_DAYS),
+        visible_from or today - timedelta(days=FORECAST_HISTORY_DAYS),
+    )
+    stmt = (
+        select(MeterReading)
+        .where(
+            MeterReading.submeter_id == submeter.submeter_id,
+            MeterReading.status == ReadingStatus.ACCEPTED,
+            MeterReading.reading_kwh.is_not(None),
+            MeterReading.captured_at >= manila_day_start_of(history_start),
+            MeterReading.captured_at < manila_day_start(now),
+        )
+        .order_by(MeterReading.captured_at.desc())
+        .limit(MAX_READINGS)
+    )
+    rows = list(db.scalars(stmt))
+    rows.reverse()
+    readings = pd.DataFrame(
+        [
+            {"timestamp": r.captured_at, "cumulative_kwh": float(r.reading_kwh)}
+            for r in rows
+        ],
+        columns=["timestamp", "cumulative_kwh"],
+    )
+    if readings.empty:
+        return _insufficient_forecast(period_start, period_end)
+
+    try:
+        result = await forecast_unit_consumption(
+            readings=readings,
+            latitude=float(room.property.latitude),
+            longitude=float(room.property.longitude),
+            future_start=today.isoformat(),
+            future_end=period_end.isoformat(),
+        )
+    except InsufficientForecastData:
+        return _insufficient_forecast(period_start, period_end)
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Weather data is temporarily unavailable",
+        ) from exc
+
+    daily = calculate_daily_consumption(readings)
+    actual_to_date = daily.loc[
+        (daily["date"].dt.date >= period_start)
+        & (daily["date"].dt.date < today),
+        "consumption",
+    ].sum()
+
+    forecast = result["forecast"]
+    actual_decimal = Decimal(str(actual_to_date)).quantize(Decimal("0.001"))
+    remaining = Decimal(str(forecast["total_mean"])).quantize(Decimal("0.001"))
+    return UnitConsumptionForecast(
+        status="ready",
+        period_start=period_start,
+        period_end=period_end,
+        consumption_to_date_kwh=actual_decimal,
+        projected_remaining_kwh=remaining,
+        projected_total_kwh=(actual_decimal + remaining).quantize(Decimal("0.001")),
+        projected_total_lower_kwh=(
+            actual_decimal + Decimal(str(forecast["total_lower"]))
+        ).quantize(Decimal("0.001")),
+        projected_total_upper_kwh=(
+            actual_decimal + Decimal(str(forecast["total_upper"]))
+        ).quantize(Decimal("0.001")),
+        weather_fallback_days=result["weather_fallback_days"],
+    )
 
 
 @router.get("/{unit_id}/readings", response_model=ReadingsPage)

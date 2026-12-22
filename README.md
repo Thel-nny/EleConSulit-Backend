@@ -8,7 +8,8 @@ This repository contains:
 - the **database models and migrations** (SQLAlchemy + Alembic) for PostgreSQL / Neon
 - accounts and security: sign-in, sign-up with emailed codes, password reset by email or SMS, role-based access
 - room join codes (QR), tenant join requests, readings, summaries, bills, and private payment proofs
-- planned: the **OCR pipeline** (OpenCV + PaddleOCR), **forecasting** (Bayesian degree-day regression), and scheduled billing jobs
+- planned: the **OCR pipeline** (OpenCV + PaddleOCR) and scheduled billing jobs
+- Bayesian degree-day month-end electricity forecasts for authorized units
 
 The mobile app lives in a separate repository: [EleConSulit-Frontend](https://github.com/Thel-nny/EleConSulit-Frontend).
 
@@ -217,6 +218,9 @@ With Docker only (no `.venv`), prefix any of them with `docker compose exec api`
 | Approve the tenant          | Sign in as `landlord@demo.local` and open **Requests**.                                                                                                                                                                                       |
 | Forgot password             | Tap **Forgot password?** on sign-in. The reset code appears in the API logs.                                                                                                                                                                  |
 | Try the API without the app | Open http://localhost:8000/docs, call `POST /v1/auth/login`, copy `access_token`, click **Authorize**, paste it, then try `GET /v1/me`.                                                                                                       |
+| Forecast month-end use      | With a verified account and a unit with accepted readings and property coordinates, call `GET /v1/units/{unit_id}/forecast`.                                                                                                                  |
+
+The forecast response includes month-to-date consumption through yesterday (Manila time), projected use for today through month-end, and a 90% Bayesian prediction interval. Forecasts need at least 14 matched daily consumption and weather observations. Days beyond Open-Meteo's 16-day forecast horizon use the historical mean cooling degree days; `weather_fallback_days` reports how many. The endpoint returns `503` if weather access fails or `WEATHER_OFFLINE=true`.
 
 ---
 
@@ -232,7 +236,7 @@ With Docker only (no `.venv`), prefix any of them with `docker compose exec api`
 | Auth               | JWT (PyJWT) + bcrypt password hashing              |
 | Email / SMS codes  | SMTP (e.g. Gmail) / Semaphore                      |
 | OCR                | OpenCV (preprocessing) + PaddleOCR                 |
-| Forecasting        | NumPy, Bayesian degree-day regression              |
+| Forecasting        | pandas, PyMC Bayesian degree-day regression         |
 | Weather data       | Open-Meteo API (via httpx)                         |
 | Scheduled jobs     | APScheduler (cutoff billing, daily notifications)  |
 | Tests              | pytest                                             |
@@ -260,7 +264,7 @@ EleConSulit-Backend/
 │   ├── models/              # Database tables: users, properties/rooms, devices, readings, billing, invites, rates, audit
 │   ├── schemas/             # Request/response shapes: auth, join, units, bills
 │   ├── routers/             # Endpoints: auth, invites (join codes/requests), properties, units, bills
-│   ├── services/            # Logic: access rules, accounts, joining, login limits, summaries, payment proofs
+│   ├── services/            # Logic: access rules, accounts, forecasting, summaries, payment proofs
 │   └── devtools/            # seed, make_room_qr, send_test_code (development only)
 ├── migrations/              # Alembic migration scripts (migrations/versions/)
 ├── alembic.ini              # Alembic configuration

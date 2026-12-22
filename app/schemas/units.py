@@ -25,6 +25,19 @@ class ForecastOut(BaseModel):
     period_end: date | None
 
 
+class UnitConsumptionForecast(BaseModel):
+    status: Literal["ready", "insufficient_data"]
+    period_start: date
+    period_end: date
+    # Actual consumption through the end of yesterday (Manila time).
+    consumption_to_date_kwh: Decimal | None
+    projected_remaining_kwh: Decimal | None
+    projected_total_kwh: Decimal | None
+    projected_total_lower_kwh: Decimal | None
+    projected_total_upper_kwh: Decimal | None
+    weather_fallback_days: int
+
+
 class UnitSummary(BaseModel):
     unit_id: uuid.UUID
     # From the latest ACCEPTED reading only; flagged/pending readings never appear here.

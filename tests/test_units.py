@@ -294,3 +294,65 @@ def test_room_without_submeter(client, db):
     body = summary(client, "solo@test.local", room).json()
     assert body["reading_status"] == "none"
     assert body["forecast"]["status"] == "insufficient_data"
+
+
+def test_unit_month_end_forecast(client, db, world, monkeypatch):
+    world.room_a.property.latitude = Decimal("10.720200")
+    world.room_a.property.longitude = Decimal("122.562100")
+    db.commit()
+    add_reading(db, world.submeter_a, "1100", datetime(2026, 11, 30, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1102", datetime(2026, 12, 1, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1105", datetime(2026, 12, 2, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1107", datetime(2026, 12, 3, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1120", NOW)  # today's partial use is not counted yet
+
+    async def fake_forecast(**kwargs):
+        assert kwargs["future_start"] == "2026-12-05"
+        assert kwargs["future_end"] == "2026-12-31"
+        assert kwargs["readings"]["timestamp"].max() == datetime(2026, 12, 3, 2)
+        return {
+            "forecast": {
+                "total_mean": 10,
+                "total_lower": 9,
+                "total_upper": 11,
+            },
+            "weather_fallback_days": 11,
+        }
+
+    monkeypatch.setattr("app.routers.units.forecast_unit_consumption", fake_forecast)
+    response = client.get(
+        f"/v1/units/{world.room_a.room_id}/forecast",
+        headers=auth_header(client, "tenant.a@test.local"),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ready",
+        "period_start": "2026-12-01",
+        "period_end": "2026-12-31",
+        "consumption_to_date_kwh": "7.000",
+        "projected_remaining_kwh": "10.000",
+        "projected_total_kwh": "17.000",
+        "projected_total_lower_kwh": "16.000",
+        "projected_total_upper_kwh": "18.000",
+        "weather_fallback_days": 11,
+    }
+
+
+def test_unit_forecast_requires_authorized_unit(client, world):
+    response = client.get(
+        f"/v1/units/{world.room_b.room_id}/forecast",
+        headers=auth_header(client, "tenant.a@test.local"),
+    )
+    assert response.status_code == 404
+
+
+def test_unit_forecast_without_coordinates_is_insufficient(client, world):
+    response = client.get(
+        f"/v1/units/{world.room_a.room_id}/forecast",
+        headers=auth_header(client, "tenant.a@test.local"),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "insufficient_data"
+    assert response.json()["projected_total_kwh"] is None

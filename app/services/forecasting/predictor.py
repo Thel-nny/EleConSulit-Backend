@@ -1,8 +1,8 @@
 import numpy as np
-import pymc as pm
-import arviz as az
 import pandas as pd
+from starlette.concurrency import run_in_threadpool
 
+from app.core.config import settings
 from app.services.forecasting.consumption import (
     calculate_daily_consumption,
 )
@@ -19,6 +19,10 @@ from app.services.forecasting.weather import (
     fetch_daily_weather,
     fetch_temperature_forecast,
 )
+
+
+class InsufficientForecastData(ValueError):
+    """Raised when there is not enough matched consumption and weather history."""
 
 
 def predict_consumption(
@@ -100,7 +104,7 @@ async def forecast_unit_consumption(
     )
 
     if len(consumption) < 14:
-        raise ValueError(
+        raise InsufficientForecastData(
             "Insufficient historical consumption data."
         )
 
@@ -114,7 +118,8 @@ async def forecast_unit_consumption(
 
     # STEP 3: Calculate historical CDD.
     historical_weather = calculate_daily_cdd(
-        historical_weather
+        historical_weather,
+        settings.cdd_reference_temp_c,
     )
 
     # STEP 4: Combine consumption and weather.
@@ -122,50 +127,51 @@ async def forecast_unit_consumption(
         historical_weather,
         on="date",
         how="inner",
-    )
+    ).dropna(subset=["cdd", "consumption"])
 
     if len(training_data) < 14:
-        raise ValueError(
+        raise InsufficientForecastData(
             "Insufficient matched consumption and weather data."
         )
 
-    # STEP 5: Train Bayesian model.
-    _, trace = train_bayesian_model(
-        training_data["cdd"].values,
-        training_data["consumption"].values,
-    )
-
-    # STEP 6: Retrieve future weather.
+    # STEP 5: Retrieve forecast weather (Open-Meteo supports at most 16 days).
     future_weather = await fetch_temperature_forecast(
         latitude,
         longitude,
         forecast_days=16,
     )
 
-    # STEP 7: Filter weather to the requested period.
+    # STEP 6: Use the historical mean CDD beyond the weather provider's horizon.
+    future_weather = calculate_daily_cdd(
+        future_weather,
+        settings.cdd_reference_temp_c,
+    )
     future_weather = future_weather[
         (future_weather["date"] >= pd.Timestamp(future_start))
         & (future_weather["date"] <= pd.Timestamp(future_end))
     ]
-
-    if future_weather.empty:
-        raise ValueError(
-            "No future weather data available."
-        )
-
-    # STEP 8: Calculate future CDD.
-    future_weather = calculate_daily_cdd(
-        future_weather
+    future_dates = pd.date_range(future_start, future_end, freq="D")
+    future_cdd = (
+        future_weather.set_index("date")["cdd"]
+        .reindex(future_dates)
     )
+    historical_mean_cdd = float(training_data["cdd"].mean())
+    weather_fallback_days = int(future_cdd.isna().sum())
+    future_cdd = future_cdd.fillna(historical_mean_cdd)
 
-    # STEP 9: Generate forecast.
-  
+    # Sampling is CPU-bound; do not block FastAPI's event loop.
+    _, trace = await run_in_threadpool(
+        train_bayesian_model,
+        training_data["cdd"].to_numpy(),
+        training_data["consumption"].to_numpy(),
+    )
     forecast = predict_consumption(
         trace,
-        future_weather["cdd"].values,
+        future_cdd.to_numpy(),
     )
 
     return {
         "forecast": forecast,
         "future_weather": future_weather,
+        "weather_fallback_days": weather_fallback_days,
     }

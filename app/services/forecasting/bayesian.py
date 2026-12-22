@@ -1,5 +1,4 @@
 import numpy as np
-import pymc as pm
 
 
 def train_bayesian_model(
@@ -43,7 +42,9 @@ def train_bayesian_model(
             "CDD and consumption cannot be negative."
         )
 
-        # Calculate data-dependent prior scales.
+    import pymc as pm
+
+    # Calculate data-dependent prior scales.
     mean_consumption = float(np.mean(consumption))
     std_consumption = float(np.std(consumption))
     std_cdd = float(np.std(cdd))

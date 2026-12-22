@@ -7,8 +7,22 @@ from app.services.forecasting.degree_days import calculate_cdd
 from app.services.forecasting.predictor import predict_consumption
 
 
-CSV_PATH = "forecasting-dataset/dataset.csv"
+CSV_PATH = "forecasting-dataset/Copy of cleandata - Copy.csv"
+OUTPUT_PATH = "forecasting-dataset/forecast_results.csv"
+
 BASE_TEMPERATURE = 24.0
+
+# Dataset records power every 15 minutes.
+INTERVAL_MINUTES = 15
+INTERVAL_HOURS = INTERVAL_MINUTES / 60
+
+# 24 hours * 4 readings per hour = 96 readings per day.
+EXPECTED_INTERVALS_PER_DAY = 96
+
+# Reserve the latest 20% of complete days for testing.
+TEST_RATIO = 0.20
+
+MIN_TRAINING_DAYS = 14
 
 
 def main():
@@ -18,82 +32,207 @@ def main():
         encoding="utf-8-sig",
     )
 
-    # 2. Parse and validate columns
-    df["Time"] = pd.to_datetime(
-        df["Time"],
-        format="%d/%m/%Y %H:%M",
+    # Remove accidental whitespace around column names.
+    df.columns = df.columns.str.strip()
+
+    # 2. Validate required columns
+    required_columns = [
+        "date",
+        "Power Consumption",
+        "Outdoor Temperature",
+    ]
+
+    missing_columns = [
+        column
+        for column in required_columns
+        if column not in df.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"Missing required columns: {missing_columns}\n"
+            f"Available columns: {df.columns.tolist()}"
+        )
+
+    # 3. Parse and validate data types
+    df["date"] = pd.to_datetime(
+        df["date"],
         errors="coerce",
     )
 
-    df["kWh"] = pd.to_numeric(df["kWh"], errors="coerce")
-    df["Temperature"] = pd.to_numeric(
-        df["Temperature"], errors="coerce"
+    df["Power Consumption"] = pd.to_numeric(
+        df["Power Consumption"],
+        errors="coerce",
     )
+
+    df["Outdoor Temperature"] = pd.to_numeric(
+        df["Outdoor Temperature"],
+        errors="coerce",
+    )
+
 
     df = df.dropna(
-        subset=["Time", "kWh", "Temperature"]
+        subset=[
+            "date",
+            "Power Consumption",
+            "Outdoor Temperature",
+        ]
     )
 
-    df = df.sort_values("Time")
+    df = df.sort_values("date").reset_index(drop=True)
 
-    # 3. Check duplicate timestamps
-    duplicates = df["Time"].duplicated().sum()
+    if df.empty:
+        raise ValueError("No valid dataset records found.")
 
-    if duplicates > 0:
-        raise ValueError(
-            f"Dataset contains {duplicates} duplicate timestamps."
+    if (
+        not np.isfinite(
+            df[
+                [
+                    "Power Consumption",
+                    "Outdoor Temperature",
+                ]
+            ].to_numpy(dtype=float)
+        ).all()
+    ):
+        raise ValueError("Dataset contains infinite values.")
+
+    if (df["Power Consumption"] < 0).any():
+        raise ValueError("Power consumption cannot be negative.")
+
+    # 4. Combine repeated readings at the same timestamp.
+    duplicate_rows = int(df["date"].duplicated().sum())
+    if duplicate_rows:
+        df = (
+            df.groupby("date", as_index=False)
+            .agg(
+                {
+                    "Power Consumption": "mean",
+                    "Outdoor Temperature": "mean",
+                }
+            )
+        )
+        print(
+            "Duplicate timestamp rows combined:",
+            duplicate_rows,
         )
 
-    # 4. Check hourly intervals
-    intervals = df["Time"].diff().dropna()
+    # 5. Check sampling intervals
+    intervals = df["date"].diff().dropna()
 
     print("Time interval distribution:")
     print(intervals.value_counts().head())
 
-    # 5. Aggregate hourly data into daily data
-    daily = df.set_index("Time").resample("D").agg(
-        kWh=("kWh", "sum"),
-        Temperature=("Temperature", "mean"),
-        hours=("kWh", "count"),
-        unique_hours=("kWh", "size"),
+    expected_interval = pd.Timedelta(
+        minutes=INTERVAL_MINUTES
     )
 
-    # Retain only complete days
+    incorrect_intervals = intervals[
+        intervals != expected_interval
+    ]
+
+    print(
+        "\nIncorrect interval count:",
+        len(incorrect_intervals),
+    )
+
+    # 6. Convert power (kW) into interval energy (kWh)
+    #
+    # Assumption: each recorded power value represents
+    # the average power during its 15-minute interval.
+    df["interval_kWh"] = (
+        df["Power Consumption"] * INTERVAL_HOURS
+    )
+
+    # 7. Aggregate 15-minute observations into daily data
+    daily = (
+        df.set_index("date")
+        .resample("D")
+        .agg(
+            kWh=("interval_kWh", "sum"),
+            Temperature=("Outdoor Temperature", "mean"),
+            intervals=("interval_kWh", "count"),
+            unique_timestamps=("interval_kWh", "size"),
+        )
+    )
+
+    # 8. Retain only complete days
+    #
+    # A complete day must contain exactly 96 records.
     daily = daily[
-        (daily["hours"] == 24)
-        & (daily["unique_hours"] == 24)
+        (daily["intervals"] == EXPECTED_INTERVALS_PER_DAY)
+        & (
+            daily["unique_timestamps"]
+            == EXPECTED_INTERVALS_PER_DAY
+        )
     ].copy()
 
-    if len(daily) < 15:
+    if len(daily) < MIN_TRAINING_DAYS + 1:
         raise ValueError(
-            "Not enough complete days for training and testing."
+            "Not enough complete days for training and testing. "
+            f"Found {len(daily)} complete days."
         )
 
-    # 6. Calculate CDD
+    # 9. Calculate Cooling Degree Days
     daily["cdd"] = calculate_cdd(
         daily["Temperature"],
         base_temperature=BASE_TEMPERATURE,
     )
 
-    # 7. Inspect dataset
+    # 10. Inspect processed dataset
     print("\nProcessed daily dataset:")
     print(daily.head())
 
     print("\nTotal complete days:", len(daily))
-    print("Positive CDD days:", (daily["cdd"] > 0).sum())
+    print(
+        "Positive CDD days:",
+        (daily["cdd"] > 0).sum(),
+    )
 
-    # 8. Chronological split
-    # Reserve the latest 20% for testing
-    train = daily.iloc[:-2].copy()
-    test = daily.iloc[-2:].copy()
+    print(
+        "Average daily consumption:",
+        round(daily["kWh"].mean(), 3),
+        "kWh",
+    )
 
-    if len(train) < 14 or len(test) == 0:
-        raise ValueError("Insufficient training/testing data.")
+    print(
+        "Average daily temperature:",
+        round(daily["Temperature"].mean(), 2),
+        "°C",
+    )
+
+    # 11. Chronological train/test split
+    test_days = max(
+        1,
+        int(np.ceil(len(daily) * TEST_RATIO)),
+    )
+
+    train = daily.iloc[:-test_days].copy()
+    test = daily.iloc[-test_days:].copy()
+
+    if len(train) < MIN_TRAINING_DAYS:
+        raise ValueError(
+            f"Only {len(train)} training days available. "
+            f"At least {MIN_TRAINING_DAYS} are required."
+        )
 
     print("\nTraining days:", len(train))
     print("Testing days:", len(test))
 
-    # 9. Train Bayesian model
+    print(
+        "Training period:",
+        train.index.min().date(),
+        "to",
+        train.index.max().date(),
+    )
+
+    print(
+        "Testing period:",
+        test.index.min().date(),
+        "to",
+        test.index.max().date(),
+    )
+
+    # 12. Train Bayesian Degree-Day Regression
     _, trace = train_bayesian_model(
         train["cdd"].to_numpy(),
         train["kWh"].to_numpy(),
@@ -101,33 +240,38 @@ def main():
         tune=2000,
     )
 
-    # 10. Predict testing period
+    # 13. Predict testing period
     forecast = predict_consumption(
         trace,
         test["cdd"].to_numpy(),
     )
 
-    # 11. Compare actual and predicted values
+    # 14. Compare actual and predicted consumption
     results = pd.DataFrame({
         "date": test.index,
         "actual_kWh": test["kWh"].to_numpy(),
         "predicted_kWh": forecast["daily_mean"],
         "lower_90": forecast["daily_lower"],
         "upper_90": forecast["daily_upper"],
+        "temperature_C": test["Temperature"].to_numpy(),
+        "cdd": test["cdd"].to_numpy(),
     })
 
     actual = results["actual_kWh"].to_numpy()
     predicted = results["predicted_kWh"].to_numpy()
 
     mae = np.mean(np.abs(actual - predicted))
-    rmse = np.sqrt(np.mean((actual - predicted) ** 2))
+
+    rmse = np.sqrt(
+        np.mean((actual - predicted) ** 2)
+    )
 
     coverage = np.mean(
         (actual >= results["lower_90"])
         & (actual <= results["upper_90"])
     ) * 100
 
-    # 12. Display results
+    # 15. Display results
     print("\nActual vs predicted:")
     print(results.to_string(index=False))
 
@@ -136,11 +280,13 @@ def main():
     print(f"RMSE: {rmse:.4f} kWh")
     print(f"90% interval coverage: {coverage:.2f}%")
 
-    # 13. Save results
+    # 16. Save results
     results.to_csv(
-        "forecasting-dataset/forecast_results.csv",
+        OUTPUT_PATH,
         index=False,
     )
+
+    print(f"\nResults saved to: {OUTPUT_PATH}")
 
 
 if __name__ == "__main__":

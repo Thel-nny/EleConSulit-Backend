@@ -43,30 +43,49 @@ def train_bayesian_model(
             "CDD and consumption cannot be negative."
         )
 
+        # Calculate data-dependent prior scales.
+    mean_consumption = float(np.mean(consumption))
+    std_consumption = float(np.std(consumption))
+    std_cdd = float(np.std(cdd))
+
+    alpha_scale = max(
+        mean_consumption,
+        2 * std_consumption,
+        1.0,
+    )
+
+    beta_scale = (
+        max(2 * std_consumption / std_cdd, 1.0)
+        if std_cdd > 0
+        else 1.0
+    )
+
+    sigma_scale = max(
+        std_consumption,
+        1.0,
+    )
+
     with pm.Model() as model:
 
-        # Prior for baseline daily consumption.
-        alpha = pm.HalfNormal(
+        alpha = pm.TruncatedNormal(
             "alpha",
-            sigma=10,
+            mu=mean_consumption,
+            sigma=alpha_scale,
+            lower=0,
         )
 
-        # Prior for temperature sensitivity.
         beta = pm.HalfNormal(
             "beta",
-            sigma=2,
+            sigma=beta_scale,
         )
 
-        # Prior for unexplained daily variation.
         sigma = pm.HalfNormal(
             "sigma",
-            sigma=5,
+            sigma=sigma_scale,
         )
 
-        # Expected daily electricity consumption.
         mu = alpha + beta * cdd
 
-        # Observed consumption.
         pm.Normal(
             "observed_consumption",
             mu=mu,
@@ -74,13 +93,12 @@ def train_bayesian_model(
             observed=consumption,
         )
 
-        # Estimate posterior distributions.
         trace = pm.sample(
             draws=draws,
             tune=tune,
-            chains=2,
+            chains=4,
             cores=1,
-            target_accept=0.90,
+            target_accept=0.95,
             random_seed=42,
             progressbar=False,
         )

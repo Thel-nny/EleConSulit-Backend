@@ -2,7 +2,7 @@
 
 Landlord-only: tenants and admins get 403. Another landlord's property, or a room in
 it, is a 404 (app/services/properties.py). Pairing a camera device to a submeter is
-NOT here: that stays in the administrator's workflow.
+NOT here:
 """
 
 import uuid

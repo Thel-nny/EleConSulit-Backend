@@ -320,7 +320,7 @@ def test_unit_month_end_forecast(client, db, world, monkeypatch):
         }
 
     monkeypatch.setattr("app.routers.units.forecast_unit_consumption", fake_forecast)
-    response = client.get(
+    response = client.post(
         f"/v1/units/{world.room_a.room_id}/forecast",
         headers=auth_header(client, "tenant.a@test.local"),
     )
@@ -340,7 +340,7 @@ def test_unit_month_end_forecast(client, db, world, monkeypatch):
 
 
 def test_unit_forecast_requires_authorized_unit(client, world):
-    response = client.get(
+    response = client.post(
         f"/v1/units/{world.room_b.room_id}/forecast",
         headers=auth_header(client, "tenant.a@test.local"),
     )
@@ -348,7 +348,7 @@ def test_unit_forecast_requires_authorized_unit(client, world):
 
 
 def test_unit_forecast_without_coordinates_is_insufficient(client, world):
-    response = client.get(
+    response = client.post(
         f"/v1/units/{world.room_a.room_id}/forecast",
         headers=auth_header(client, "tenant.a@test.local"),
     )

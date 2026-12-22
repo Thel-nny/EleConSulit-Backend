@@ -45,6 +45,8 @@ class PropertyOut(BaseModel):
     name: str
     address: str
     room_count: int
+    utility_provider: str
+    cutoff_day: int | None
 
 
 class ReadingOut(BaseModel):

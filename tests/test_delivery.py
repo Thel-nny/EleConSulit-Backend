@@ -99,8 +99,19 @@ def test_semaphore_failure_is_logged_not_raised(monkeypatch):
 
 
 def make_settings(**values) -> Settings:
-    base = {"database_url": "sqlite://", "jwt_secret": "x", "admin_email": "a@b.c", "admin_password": "x"}
-    return Settings(_env_file=None, **base, **values)
+    base = {
+        "database_url": "sqlite://",
+        "jwt_secret": "x",
+        "admin_email": "a@b.c",
+        "admin_password": "x",
+        "email_backend": "console",
+        "sms_backend": "console",
+        "smtp_host": "",
+        "smtp_user": "",
+        "smtp_password": "",
+        "semaphore_api_key": "",
+    }
+    return Settings(_env_file=None, **(base | values))
 
 
 def test_development_console_is_fine():

@@ -302,3 +302,13 @@ def test_decline_gives_no_access_and_tenant_can_ask_again(client, db, pending_re
     assert again.status_code == 201 and again.json()["id"] != request_id
     statuses = [r.status for r in db.query(JoinRequest).order_by(JoinRequest.created_at)]
     assert sorted(statuses) == [JoinRequestStatus.DECLINED, JoinRequestStatus.PENDING]
+
+
+def test_landlord_cannot_approve_overlapping_room_occupancy(client, db, pending_request):
+    room, code, request_id = pending_request
+    make_user(db, "second@test.local", Role.TENANT)
+    second = client.post("/v1/join-requests", json={"code": code}, headers=auth_header(client, "second@test.local"))
+    owner = auth_header(client, "landlord@test.local")
+    assert client.post(f"/v1/join-requests/{request_id}/approve", headers=owner).status_code == 200
+    assert client.post(f"/v1/join-requests/{second.json()['id']}/approve", headers=owner).status_code == 409
+    assert db.query(TenantAssignment).filter_by(room_id=room.room_id).count() == 1

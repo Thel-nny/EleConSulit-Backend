@@ -91,7 +91,7 @@ def bill_access_filter(user: User, today: date) -> ColumnElement[bool]:
         mine = select(TenantAssignment.assignment_id).where(
             TenantAssignment.tenant_id == user.user_id, _active(today)
         )
-        return Bill.assignment_id.in_(mine) & (Bill.status != BillStatus.DRAFT)
+        return Bill.assignment_id.in_(mine) & Bill.status.not_in((BillStatus.DRAFT, BillStatus.PENDING_READING, BillStatus.SUPERSEDED))
     if user.role == Role.LANDLORD:
         owned = (
             select(TenantAssignment.assignment_id)

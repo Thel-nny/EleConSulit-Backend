@@ -1,7 +1,8 @@
-//Do not edit this without informing other developers. This file is used to install dependencies for the project.
+# Do not edit this without informing other developers. This file is used to install dependencies for the project.
 fastapi==0.165.0
 uvicorn[standard]==0.55.0
 SQLAlchemy==2.1.9
+supervision==0.29.0
 psycopg[binary]==3.3.9
 pydantic-settings==2.16.3
 PyJWT==2.15.1
@@ -12,3 +13,4 @@ pytesseract==0.3.13
 numpy==2.5.5
 httpx==0.29.0
 APScheduler==3.11.3
+alembic==1.20.1

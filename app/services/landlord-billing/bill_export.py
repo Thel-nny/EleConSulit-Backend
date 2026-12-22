@@ -21,6 +21,11 @@ def _money(value) -> str:
     return f"PHP {value:,.2f}"
 
 
+def _rate(value) -> str:
+    # Preserve stored precision on older bills and overheads.
+    return _money(value) if value == round(value, 2) else f"PHP {value:,.4f}"
+
+
 def _reading_image(reading: MeterReading | None) -> Path | None:
     if reading is None or not reading.image_path:
         return None
@@ -39,11 +44,14 @@ def render_bill_pdf(db: Session, bill: Bill) -> bytes:
     period = db.get(BillingPeriod, bill.billing_period_id)
     assignment = db.get(TenantAssignment, bill.assignment_id)
     room = db.get(Room, assignment.room_id) if assignment else None
-    assert period is not None and room is not None
+    assert period is not None
+    assert assignment is not None
+    assert room is not None
 
     previous = db.get(MeterReading, bill.previous_reading_id) if bill.previous_reading_id else None
     current = db.get(MeterReading, bill.current_reading_id)
     overheads = overheads_of(db, bill.bill_id)
+    start = max(period.start_date, assignment.start_date)
     end = bill.period_end or period.end_date
 
     out = BytesIO()
@@ -67,7 +75,7 @@ def render_bill_pdf(db: Session, bill: Bill) -> bytes:
             [
                 ["Bill ID", str(bill.bill_id)],
                 ["Room", room.name],
-                ["Billing period", f"{period.start_date:%b %d, %Y} - {end:%b %d, %Y}"],
+                ["Billing period", f"{start:%b %d, %Y} - {end:%b %d, %Y}"],
                 ["Due date", bill.due_date.strftime("%b %d, %Y") if bill.due_date else "Not set"],
                 ["Status", bill.status.value],
             ],
@@ -81,7 +89,7 @@ def render_bill_pdf(db: Session, bill: Bill) -> bytes:
                 ["Previous reading", f"{bill.previous_reading_kwh:,.3f} kWh"],
                 ["Current reading", f"{bill.current_reading_kwh:,.3f} kWh"],
                 ["Consumption", f"{bill.total_kwh:,.3f} kWh"],
-                ["Rate", f"{_money(bill.rate_per_kwh)} / kWh"],
+                ["Rate", f"{_rate(bill.rate_per_kwh)} / kWh"],
                 ["Electricity charge", _money(bill.electricity_charge)],
             ],
             colWidths=[100 * mm, 67 * mm],
@@ -97,7 +105,7 @@ def render_bill_pdf(db: Session, bill: Bill) -> bytes:
     ]
     overhead_rows = [["Reason", "Amount per kWh"]]
     overhead_rows.extend(
-        [[item.reason, _money(item.amount_per_kwh) if item.amount_per_kwh is not None else "Included in rate"] for item in overheads]
+        [[item.reason, _rate(item.amount_per_kwh) if item.amount_per_kwh is not None else "Included in rate"] for item in overheads]
     )
     if not overheads:
         overhead_rows.append(["No overhead items", "-"])

@@ -4,6 +4,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    CheckConstraint,
     Date,
     DateTime,
     Enum,
@@ -56,6 +57,8 @@ class BillingPeriod(Base):
 
 
 class BillStatus(str, enum.Enum):
+    PENDING_READING = "PENDING_READING"
+    OVERDUE = "OVERDUE"
     DRAFT = "DRAFT"  # generated, landlord reviewing
     SENT = "SENT"  # sent to tenant
     PAID = "PAID"  # payment confirmed by landlord
@@ -67,8 +70,8 @@ class Bill(Base):
     """A tenant's bill for one billing period.
 
     Bills are never overwritten (R3.7.56). A correction creates a new row with
-    version + 1 and revises_bill_id pointing at the old one, which becomes
-    SUPERSEDED. The unique constraint stops the cutoff job from creating the
+    version + 1 and revises_bill_id pointing at the old one. Only replaced
+    drafts become SUPERSEDED. The unique constraint stops the cutoff job from creating the
     same bill twice (R3.7.44).
 
     The readings, rate and amounts are copied into the bill, so an old bill
@@ -76,7 +79,17 @@ class Bill(Base):
     """
 
     __tablename__ = "bills"
-    __table_args__ = (UniqueConstraint("assignment_id", "billing_period_id", "version"),)
+    __table_args__ = (
+        UniqueConstraint("assignment_id", "billing_period_id", "version"),
+        CheckConstraint(
+            "(status = 'PENDING_READING' AND total_kwh IS NULL AND total_amount IS NULL "
+            "AND electricity_charge IS NULL) OR (status <> 'PENDING_READING' AND "
+            "previous_reading_kwh IS NOT NULL AND current_reading_id IS NOT NULL AND "
+            "current_reading_kwh IS NOT NULL AND total_kwh IS NOT NULL AND "
+            "(status = 'DRAFT' OR (rate_per_kwh IS NOT NULL AND electricity_charge IS NOT NULL "
+            "AND total_amount IS NOT NULL)))", name="billing_snapshot",
+        ),
+    )
 
     bill_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     # RESTRICT everywhere: bills must never disappear because something else was deleted.
@@ -96,17 +109,17 @@ class Bill(Base):
     previous_reading_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("meter_readings.reading_id", ondelete="RESTRICT")
     )
-    current_reading_id: Mapped[uuid.UUID] = mapped_column(
+    current_reading_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("meter_readings.reading_id", ondelete="RESTRICT")
     )
-    previous_reading_kwh: Mapped[Decimal] = mapped_column(Numeric(12, 3))
-    current_reading_kwh: Mapped[Decimal] = mapped_column(Numeric(12, 3))
-    total_kwh: Mapped[Decimal] = mapped_column(Numeric(12, 3))
-    rate_per_kwh: Mapped[Decimal] = mapped_column(Numeric(12, 4))  # the landlord's rate, as charged
+    previous_reading_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    current_reading_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    total_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    rate_per_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))  # the landlord's rate, as charged
     # The utility provider's rate shown next to it, so the tenant can compare (may be unknown).
     provider_rate_per_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
-    electricity_charge: Mapped[Decimal] = mapped_column(Numeric(12, 2))
-    total_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))  # charge + bill items
+    electricity_charge: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    total_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))  # charge + bill items
     # Last day this bill covers. Null = the period's cutoff. Earlier when the landlord
     # billed before the cutoff, using the latest reading so far.
     period_end: Mapped[date | None] = mapped_column(Date)

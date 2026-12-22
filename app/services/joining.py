@@ -114,10 +114,20 @@ def decide(
     if request.status != JoinRequestStatus.PENDING:
         raise HTTPException(status.HTTP_409_CONFLICT, "This request was already answered")
 
+    if approve:
+        # Serialize different approvals for the same room. The new tenancy is open-ended.
+        db.scalar(select(Room.room_id).where(Room.room_id == request.room_id).with_for_update())
+        conflict = db.scalar(select(TenantAssignment.assignment_id).where(
+            TenantAssignment.room_id == request.room_id,
+            or_(TenantAssignment.end_date.is_(None), TenantAssignment.end_date >= manila_today(now)),
+        ))
+        if conflict:
+            raise HTTPException(409, "This room already has an overlapping tenancy")
+
     request.status = JoinRequestStatus.APPROVED if approve else JoinRequestStatus.DECLINED
     request.decided_at = now
     request.decided_by = landlord.user_id
-    if approve and not lives_in_room(db, request.tenant_id, request.room_id, now):
+    if approve:
         db.add(
             TenantAssignment(
                 tenant_id=request.tenant_id,

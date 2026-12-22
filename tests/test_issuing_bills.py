@@ -17,6 +17,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -42,6 +43,7 @@ from app.models import (
     User,
     UtilityRate,
 )
+from app.schemas.bills import BillRevisionIn, IssueBillsIn
 from tests.conftest import auth_header, make_user
 
 # 10:00 on 20 June 2026 in Manila: the June 16 – July 15 cycle is running.
@@ -118,7 +120,7 @@ def world(db: Session) -> World:
     db.flush()
 
     a1, m1 = _room(db, prop, "Room A1", "1000.0")
-    a2, _ = _room(db, prop, "Room A2", "500.0")
+    a2, m2 = _room(db, prop, "Room A2", "500.0")
     _room(db, prop, "Room B1", "0")  # no tenant: never billed
     db.add_all(
         [
@@ -126,13 +128,17 @@ def world(db: Session) -> World:
             TenantAssignment(tenant_id=tenant2.user_id, room_id=a2.room_id, start_date=date(2026, 5, 1)),
         ]
     )
-    # Room A1's camera readings. A2's camera has sent nothing.
+    # Both rooms have opening readings. A2 has no closing reading.
+    _reading(db, m1, "1000.0", manila(date(2026, 5, 15)))
+    _reading(db, m2, "500.0", manila(date(2026, 5, 15)))
     _reading(db, m1, "1100.0", manila(date(2026, 6, 15)))  # last one before the June 15 cutoff
     _reading(db, m1, "1150.5", manila(date(2026, 6, 19)))  # so far in the running cycle
     _reading(db, m1, "9999.0", manila(date(2026, 6, 20), 8), ReadingStatus.FLAGGED)  # failed validation
 
     closed = BillingPeriod(property_id=prop.property_id, start_date=date(2026, 5, 16), end_date=date(2026, 6, 15),
-                           status=BillingPeriodStatus.AWAITING_MAIN_BILL, utility_rate_id=rate.rate_id)
+                           status=BillingPeriodStatus.AWAITING_MAIN_BILL, utility_rate_id=rate.rate_id,
+                           main_bill_amount=Decimal("1425.37"), main_meter_kwh=Decimal("100"),
+                           effective_rate_per_kwh=Decimal("14.2537"))
     running = BillingPeriod(property_id=prop.property_id, start_date=date(2026, 6, 16), end_date=date(2026, 7, 15),
                             utility_rate_id=rate.rate_id)
     db.add_all([closed, running])
@@ -344,12 +350,22 @@ def test_draft_is_replaced_not_overwritten(client, db, world):
     new = db.get(Bill, uuid.UUID(res.json()[0]["bill_id"]))
     assert new.version == 2 and new.revises_bill_id == draft.bill_id
     assert db.get(Bill, draft.bill_id).status == BillStatus.SUPERSEDED
+    assert client.get(f"/v1/bills/{draft.bill_id}/export", headers=auth_header(client, "landlord@test.local")).status_code == 409
 
 
 # ---- Finalized bill export ---------------------------------------------------------------
 
 
-def test_landlord_exports_selected_finalized_bill_as_pdf(client, db, world):
+def test_landlord_exports_selected_finalized_bill_as_pdf(client, db, world, monkeypatch, tmp_path):
+    from PIL import Image
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    for value in ("1000", "1100"):
+        reading = db.scalar(select(MeterReading).where(MeterReading.reading_kwh == Decimal(value)))
+        reading.image_path = f"{value}.png"
+        Image.new("RGB", (8, 8), (int(value) // 10, 0, 0)).save(tmp_path / reading.image_path)
+    db.commit()
     issued = send(client, world.closed, body({"unit_id": str(world.a1.room_id)})).json()[0]
     response = client.get(
         f"/v1/bills/{issued['bill_id']}/export",
@@ -363,7 +379,9 @@ def test_landlord_exports_selected_finalized_bill_as_pdf(client, db, world):
     from pypdf import PdfReader
     from io import BytesIO
 
-    text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(response.content)).pages)
+    pages = PdfReader(BytesIO(response.content)).pages
+    assert sum(len(page.images) for page in pages) >= 2
+    text = "\n".join(page.extract_text() or "" for page in pages)
     for expected in (
         "Version 1",
         "Previous reading",
@@ -383,26 +401,21 @@ def test_landlord_exports_selected_finalized_bill_as_pdf(client, db, world):
 
 
 def test_export_keeps_the_requested_saved_version(client, db, world):
-    draft = Bill(
-        assignment_id=db.scalar(select(TenantAssignment.assignment_id).where(TenantAssignment.room_id == world.a1.room_id)),
-        billing_period_id=world.closed.billing_period_id,
-        current_reading_id=db.scalar(select(MeterReading.reading_id).where(MeterReading.reading_kwh == Decimal("1100.0"))),
-        previous_reading_kwh=Decimal("1000"), current_reading_kwh=Decimal("1100"), total_kwh=Decimal("100"),
-        rate_per_kwh=Decimal("14"), electricity_charge=Decimal("1400"), total_amount=Decimal("1400"),
-    )
-    db.add(draft)
-    db.commit()
-    newer = send(client, world.closed, body({"unit_id": str(world.a1.room_id)})).json()[0]
-
-    old_export = client.get(f"/v1/bills/{draft.bill_id}/export", headers=auth_header(client, "landlord@test.local"))
-    new_export = client.get(f"/v1/bills/{newer['bill_id']}/export", headers=auth_header(client, "landlord@test.local"))
-    assert old_export.status_code == 200 and new_export.status_code == 200
-    assert f"{draft.bill_id}-v1.pdf" in old_export.headers["content-disposition"]
-    assert f"{newer['bill_id']}-v2.pdf" in new_export.headers["content-disposition"]
+    first = send(client, world.closed, body({"unit_id": str(world.a1.room_id)})).json()[0]["bill_id"]
+    headers = auth_header(client, "landlord@test.local")
+    second = client.post(f"/v1/bills/{first}/revisions", json=_revision_body(), headers=headers).json()["id"]
+    old_export = client.get(f"/v1/bills/{first}/export", headers=headers)
+    new_export = client.get(f"/v1/bills/{second}/export", headers=headers)
+    assert old_export.status_code == new_export.status_code == 200
+    assert f"{first}-v1.pdf" in old_export.headers["content-disposition"]
+    assert f"{second}-v2.pdf" in new_export.headers["content-disposition"]
     assert old_export.content != new_export.content
 
 
-def test_denied_bill_export_returns_no_file(client, world):
+def test_denied_bill_export_returns_no_file(client, world, monkeypatch):
+    from app.services.landlord_billing import bill_export
+
+    monkeypatch.setattr(bill_export, "render_bill_pdf", lambda *_: pytest.fail("Unauthorized PDF generation"))
     issued = send(client, world.closed, body({"unit_id": str(world.a1.room_id)})).json()[0]
     response = client.get(
         f"/v1/bills/{issued['bill_id']}/export",
@@ -426,6 +439,79 @@ def _revision_body(**overrides):
         "reason": "Approved delayed camera reading",
         **overrides,
     }
+
+
+@pytest.mark.parametrize("rate", ["0.01", "9.5", "12.34", "99.99"])
+def test_landlord_rate_on_issue_and_revision(rate):
+    issued = IssueBillsIn(**body({"unit_id": str(uuid.uuid4())}, landlord_rate=rate))
+    revised = BillRevisionIn(**_revision_body(rate_per_kwh=rate))
+    assert issued.landlord_rate == revised.rate_per_kwh == Decimal(rate)
+    assert issued.provider_rate == revised.provider_rate_per_kwh == Decimal("14.2537")
+
+
+@pytest.mark.parametrize("rate", ["0", "-1", "100", "123.45", "12.345", "0.001"])
+def test_invalid_landlord_rate_on_issue_and_revision(rate):
+    with pytest.raises(ValidationError):
+        IssueBillsIn(**body({"unit_id": str(uuid.uuid4())}, landlord_rate=rate))
+    with pytest.raises(ValidationError):
+        BillRevisionIn(**_revision_body(rate_per_kwh=rate))
+
+
+def test_revision_reason_respects_audit_column_length(client, db, world):
+    issued = send(client, world.closed, body({"unit_id": str(world.a1.room_id)})).json()[0]
+    url = f"/v1/bills/{issued['bill_id']}/revisions"
+    owner = auth_header(client, "landlord@test.local")
+    assert client.post(url, json=_revision_body(reason="x" * 256), headers=owner).status_code == 422
+    assert db.query(Bill).count() == 1
+    assert client.post(url, json=_revision_body(reason="x" * 255), headers=owner).status_code == 201
+    assert db.scalar(select(AuditLog.reason).where(AuditLog.action == "bill.revised")) == "x" * 255
+
+
+def test_revision_keeps_later_readings_and_carries_corrected_opening(client, db, world):
+    from app.services.landlord_billing import bill_issuing
+
+    issued = send(client, world.closed, body({"unit_id": str(world.a1.room_id)})).json()[0]
+    original = db.get(Bill, uuid.UUID(issued["bill_id"]))
+    count = db.query(MeterReading).count()
+    response = client.post(f"/v1/bills/{original.bill_id}/revisions", json=_revision_body(),
+                           headers=auth_header(client, "landlord@test.local"))
+    assert response.status_code == 201
+    revised = db.get(Bill, uuid.UUID(response.json()["id"]))
+    assert revised.current_reading_id == original.current_reading_id
+    assert db.query(MeterReading).count() == count
+    assert Decimal(readings(client, world, world.closed).json()["units"][0]["current_kwh"]) == 1110
+    room = readings(client, world, world.running).json()["units"][0]
+    assert Decimal(room["previous_kwh"]) == 1110
+    assert Decimal(room["current_kwh"]) == Decimal("1150.5")
+    assert room["reading_error"] is None
+    _reading(db, world.a1.submeter, "1200", manila(world.running.end_date))
+    db.flush()
+    bill_issuing.prepare_drafts(db, world.prop, world.running, manila(date(2026, 7, 16)))
+    draft = db.scalar(select(Bill).where(Bill.status == BillStatus.DRAFT))
+    assert draft.previous_reading_kwh == 1110 and draft.total_kwh == 90
+
+
+def test_cutoff_decreasing_reading_is_held_and_can_recover(client, db, world, monkeypatch):
+    from app.core import email
+
+    alerts = []
+    monkeypatch.setattr(email, "send_email", lambda to, *args: alerts.append(to))
+    _reading(db, world.a1.submeter, "900", manila(world.closed.end_date, 20))
+    db.commit()
+    url = f"/v1/billing-periods/{world.closed.billing_period_id}/drafts"
+    owner = auth_header(client, "landlord@test.local")
+    response = client.post(url, headers=owner)
+    assert response.status_code == 200
+    room = response.json()["units"][0]
+    assert room["bill_status"] == "PENDING_READING" and "lower" in room["reading_error"]
+    bill = db.scalar(select(Bill).where(Bill.assignment_id == uuid.UUID(room["assignment_id"])))
+    assert bill.previous_reading_id and bill.current_reading_id is None
+    assert bill.total_kwh is None and bill.total_amount is None
+    assert world.tenant.email in alerts
+    _reading(db, world.a1.submeter, "1120", manila(world.closed.end_date, 22))
+    db.commit()
+    assert client.post(url, headers=owner).status_code == 200
+    assert bill.status == BillStatus.DRAFT and bill.total_kwh == 120
 
 
 def test_correction_creates_distinct_revised_version_and_audit_trail(client, db, world):
@@ -558,3 +644,154 @@ def test_revised_bill_payment_and_private_acknowledgment(client, db, world, tmp_
     cycles = client.get(f"/v1/properties/{world.prop.property_id}/billing-periods", headers=owner).json()
     cycle = next(c for c in cycles if c["id"] == str(world.closed.billing_period_id))
     assert cycle["bills_total"] == cycle["bills_paid"] == 1
+
+
+def test_overdue_offset_rejection_and_paid_immunity(client, db, world, monkeypatch, tmp_path):
+    from app.core.config import settings
+    from app.services.landlord_billing import overdue
+
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "billing_overdue_offset_days", None)
+    issued = send(client, world.closed, body({"unit_id": str(world.a1.room_id)}, due_date="2026-06-17")).json()[0]
+    bill = db.get(Bill, uuid.UUID(issued["bill_id"]))
+    overdue.transition(db, date(2026, 6, 20))
+    assert bill.status == BillStatus.SENT
+    monkeypatch.setattr(settings, "billing_overdue_offset_days", 2)
+    overdue.transition(db, date(2026, 6, 19))
+    assert bill.status == BillStatus.SENT
+    proof = _submit_proof(client, issued["bill_id"])
+    owner = auth_header(client, "landlord@test.local")
+    result = client.post(f"/v1/payment-proofs/{proof}/decision",
+                         json={"decision": "REJECT", "note": "Unreadable"}, headers=owner)
+    assert result.json()["status"] == "OVERDUE"
+    proof = _submit_proof(client, issued["bill_id"])
+    assert client.post(f"/v1/payment-proofs/{proof}/decision",
+                       json={"decision": "APPROVE"}, headers=owner).json()["status"] == "PAID"
+    overdue.transition(db, date(2026, 7, 1))
+    db.expire_all()
+    assert bill.status == BillStatus.PAID
+
+
+def test_overdue_skips_old_sent_versions(client, db, world, monkeypatch):
+    from app.core.config import settings
+
+    owner = auth_header(client, "landlord@test.local")
+    for room in (world.a1, world.a2):
+        res = send(client, world.closed, body({"unit_id": str(room.room_id), "current_kwh": "1100"},
+                                           due_date="2026-06-19"))
+        assert res.status_code == 201
+    old = res.json()[0]["bill_id"]
+    assert client.post(f"/v1/bills/{old}/revisions", json=_revision_body(), headers=owner).status_code == 201
+    monkeypatch.setattr(settings, "billing_overdue_offset_days", 0)
+    rows = client.get("/v1/bills", headers=owner).json()
+    assert next(b for b in rows if b["id"] == old)["status"] == "SENT"
+    assert sorted(b["status"] for b in rows) == ["OVERDUE", "REVISED", "SENT"]
+
+
+def test_cutoff_holds_alerts_and_recovers_without_replacing_saved_readings(client, db, world, monkeypatch):
+    from app.core import email
+
+    alerts = []
+    monkeypatch.setattr(email, "send_email", lambda to, *args: alerts.append(to))
+    period = world.closed
+    period.status = BillingPeriodStatus.OPEN
+    period.main_bill_amount = period.main_meter_kwh = period.effective_rate_per_kwh = None
+    db.commit()
+    url = f"/v1/billing-periods/{period.billing_period_id}"
+    owner = auth_header(client, "landlord@test.local")
+    assert client.post(url + "/close", headers=owner).status_code == 200
+    draft = db.scalar(select(Bill).where(Bill.status == BillStatus.DRAFT))
+    pending = db.scalar(select(Bill).where(Bill.status == BillStatus.PENDING_READING))
+    assert draft.total_kwh == 100 and draft.total_amount == Decimal("1425.37")
+    assert draft.previous_reading_id and draft.current_reading_id
+    assert pending.total_kwh is None and pending.total_amount is None
+    assert pending.previous_reading_kwh == 500 and pending.current_reading_id is None
+    assert sorted(alerts) == ["landlord@test.local", "tenant2@test.local"]
+    assert client.get("/v1/bills", headers=auth_header(client, "tenant2@test.local")).json() == []
+    assert send(client, period, body({"unit_id": str(world.a1.room_id)})).status_code == 409
+    assert client.post(url + "/drafts", headers=owner).status_code == 200
+    assert len(alerts) == 2
+    original = draft.current_reading_id
+    _reading(db, world.a1.submeter, "1199", manila(date(2026, 6, 16), 1))
+    _reading(db, world.a2.submeter, "570", manila(date(2026, 6, 16), 2))
+    db.commit()
+    result = client.put(url + "/main-bill", headers=owner,
+                        json={"main_bill_amount": "1200", "main_meter_kwh": "100"})
+    assert result.status_code == 200, result.text
+    assert pending.status == BillStatus.DRAFT and pending.total_kwh == 70
+    assert draft.current_reading_id == original and draft.total_amount == 1200
+    assert send(client, period, body({"unit_id": str(world.a1.room_id), "current_kwh": "1199"})).status_code == 409
+    assert send(client, period, body({"unit_id": str(world.a1.room_id)})).status_code == 201
+    assert client.post(url + "/drafts", headers=owner).status_code == 200
+    assert len(db.scalars(select(Bill)).all()) == 3
+    assert db.scalar(select(Bill).where(Bill.status == BillStatus.SENT)).current_reading_id == original
+
+
+def test_tenancy_boundaries_and_late_capture(client, db, world, monkeypatch):
+    from app.core import email
+
+    monkeypatch.setattr(email, "send_email", lambda *args: None)
+    assignment = db.scalar(select(TenantAssignment).where(TenantAssignment.room_id == world.a1.room_id))
+    assignment.start_date, assignment.end_date = date(2026, 5, 20), date(2026, 6, 4)
+    _reading(db, world.a1.submeter, "1012", manila(assignment.start_date))
+    _reading(db, world.a1.submeter, "1079", manila(date(2026, 6, 5)))
+    db.commit()
+    headers = auth_header(client, "landlord@test.local")
+    url = f"/v1/billing-periods/{world.closed.billing_period_id}/drafts"
+    assert client.post(url, headers=headers).status_code == 200
+    bill = db.scalar(select(Bill).where(Bill.assignment_id == assignment.assignment_id))
+    assert bill.status == BillStatus.PENDING_READING and bill.total_kwh is None
+    _reading(db, world.a1.submeter, "1060", manila(assignment.end_date))
+    db.commit()
+    assert client.post(url, headers=headers).status_code == 200
+    assert bill.status == BillStatus.DRAFT and bill.total_kwh == 48
+    assert bill.period_end == assignment.end_date
+    assert send(client, world.closed, body({"unit_id": str(world.a1.room_id), "previous_kwh": "1000"})).status_code == 409
+    saved = send(client, world.closed, body({"unit_id": str(world.a1.room_id)})).json()[0]
+    details = client.get("/v1/bills/" + saved["bill_id"], headers=headers).json()
+    assert details["period_start"] == "2026-05-20" and details["period_end"] == "2026-06-04"
+    assert Decimal(details["total_kwh"]) == 48
+    assert client.get("/v1/bills/" + saved["bill_id"], headers=auth_header(client, "tenant@test.local")).status_code == 404
+
+
+def test_cutoff_nearest_accepted_within_inclusive_window(client, db, world):
+    from datetime import timedelta
+
+    edge = manila(date(2026, 6, 17), 0)
+    _reading(db, world.a2.submeter, "999", edge + timedelta(seconds=1))
+    _reading(db, world.a2.submeter, "888", manila(date(2026, 6, 16)), ReadingStatus.FLAGGED)
+    db.commit()
+    assert readings(client, world, world.closed).json()["units"][1]["current_kwh"] is None
+    _reading(db, world.a2.submeter, "535", edge)
+    db.commit()
+    assert Decimal(readings(client, world, world.closed).json()["units"][1]["current_kwh"]) == 535
+
+
+def test_two_tenancies_in_cycle_require_distinct_assignments(client, db, world, monkeypatch):
+    from app.core import email
+
+    monkeypatch.setattr(email, "send_email", lambda *args: None)
+    first = db.scalar(select(TenantAssignment).where(TenantAssignment.room_id == world.a1.room_id))
+    first.end_date = date(2026, 5, 30)
+    second = TenantAssignment(room_id=first.room_id, tenant_id=make_user(db, "next@test.local", Role.TENANT).user_id,
+                              start_date=date(2026, 6, 2))
+    db.add(second)
+    _reading(db, world.a1.submeter, "1020", manila(first.end_date))
+    _reading(db, world.a1.submeter, "1030", manila(date(2026, 6, 1)))
+    db.commit()
+    owner = auth_header(client, "landlord@test.local")
+    url = f"/v1/billing-periods/{world.closed.billing_period_id}/drafts"
+    assert client.post(url, headers=owner).status_code == 200
+    pending = db.scalar(select(Bill).where(Bill.assignment_id == second.assignment_id))
+    assert pending.status == BillStatus.PENDING_READING and pending.previous_reading_kwh is None
+    assert pending.current_reading_kwh == 1100 and pending.total_kwh is None
+    _reading(db, world.a1.submeter, "1040", manila(second.start_date))
+    db.commit()
+    assert client.post(url, headers=owner).status_code == 200
+    unit = str(first.room_id)
+    assert send(client, world.closed, body({"unit_id": unit})).status_code == 409
+    result = send(client, world.closed, body(*[
+        {"unit_id": unit, "assignment_id": str(a.assignment_id)} for a in (first, second)
+    ]))
+    assert result.status_code == 201, result.text
+    assert [Decimal(row["total_amount"]) for row in result.json()] == [320, 960]

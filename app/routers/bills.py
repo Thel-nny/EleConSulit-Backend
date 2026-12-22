@@ -24,7 +24,7 @@ from app.schemas.bills import (
     ReceiptOut,
 )
 from app.services.access import bill_access_filter, get_bill_for_user
-from app.services.landlord_billing import bill_export, bill_issuing, bill_revision
+from app.services.landlord_billing import bill_export, bill_issuing, bill_revision, overdue
 from app.services.landlord_billing import payment_proofs as proofs
 
 router = APIRouter(prefix="/v1", tags=["bills"])
@@ -39,7 +39,7 @@ def _bill_out(db: DbSession, bill: Bill) -> BillOut:
     period = db.get(BillingPeriod, bill.billing_period_id)
     assignment = db.get(TenantAssignment, bill.assignment_id)
     room = db.get(Room, assignment.room_id) if assignment else None
-    assert period is not None and room is not None
+    assert period is not None and assignment is not None and room is not None
     latest_version = db.scalar(
         select(func.max(Bill.version)).where(
             Bill.assignment_id == bill.assignment_id,
@@ -52,7 +52,7 @@ def _bill_out(db: DbSession, bill: Bill) -> BillOut:
         unit_name=room.name,
         version=bill.version,
         status=bill.status.value,
-        period_start=period.start_date,
+        period_start=max(period.start_date, assignment.start_date),
         period_end=bill.period_end or period.end_date,  # earlier if billed before the cutoff
         previous_reading_kwh=bill.previous_reading_kwh,
         current_reading_kwh=bill.current_reading_kwh,
@@ -115,15 +115,23 @@ def _audit(db: DbSession, user: User, action: str, proof: PaymentProof) -> None:
 @router.get("/bills", response_model=list[BillOut])
 def list_bills(db: DbSession, now: Now, user: User = BillUser) -> list[BillOut]:
     """Tenant: bills of their active tenancy (sent ones). Landlord: bills in their properties."""
+    scope = bill_access_filter(user, manila_today(now))
+    if overdue.overdue_before(manila_today(now)) is not None:
+        overdue.transition(db, manila_today(now), scope)
+        db.commit()
     bills = db.scalars(
-        select(Bill).where(bill_access_filter(user, manila_today(now))).order_by(Bill.created_at.desc())
+        select(Bill).where(scope).order_by(Bill.created_at.desc())
     )
     return [_bill_out(db, b) for b in bills]
 
 
 @router.get("/bills/{bill_id}", response_model=BillOut)
 def get_bill(bill_id: uuid.UUID, db: DbSession, now: Now, user: User = BillUser) -> BillOut:
-    return _bill_out(db, get_bill_for_user(db, user, bill_id, manila_today(now)))
+    bill = get_bill_for_user(db, user, bill_id, manila_today(now))
+    if bill.status == BillStatus.SENT and overdue.unpaid_status(bill, manila_today(now)) == BillStatus.OVERDUE:
+        overdue.transition(db, manila_today(now), Bill.bill_id == bill_id)
+        db.commit()
+    return _bill_out(db, bill)
 
 
 @router.get("/bills/{bill_id}/receipt", response_model=ReceiptOut)
@@ -133,7 +141,7 @@ def bill_receipt(bill_id: uuid.UUID, db: DbSession, now: Now, user: User = BillU
     proof = db.scalar(select(PaymentProof).where(
         PaymentProof.bill_id == bill_id, PaymentProof.review_status == "APPROVED",
     ))
-    if bill.status != BillStatus.PAID or not proof or not proof.reviewed_at or not proof.reviewed_by:
+    if bill.status != BillStatus.PAID or bill.total_amount is None or not proof or not proof.reviewed_at or not proof.reviewed_by:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No payment acknowledgment available")
     payer = db.get(User, proof.uploaded_by)
     payee = db.get(User, proof.reviewed_by)
@@ -169,7 +177,7 @@ def create_bill_revision(
 def export_bill(bill_id: uuid.UUID, db: DbSession, now: Now, user: User = BillUser) -> Response:
     """Download the exact finalized bill version named by ``bill_id``."""
     bill = get_bill_for_user(db, user, bill_id, manila_today(now))
-    if bill.status == BillStatus.DRAFT:
+    if bill.status in (BillStatus.DRAFT, BillStatus.PENDING_READING, BillStatus.SUPERSEDED):
         raise HTTPException(status.HTTP_409_CONFLICT, "Only finalized bills can be exported")
     filename = f"eleconsulit-{bill_id}-v{bill.version}.pdf"
     return Response(
@@ -201,7 +209,7 @@ async def upload_payment_proof(
     """The tenant uploads a photo or PDF of their payment for a sent bill."""
     bill = get_bill_for_user(db, user, bill_id, manila_today(now))
     _require_latest(db, bill)
-    if bill.status not in (BillStatus.SENT, BillStatus.REVISED):
+    if bill.status not in (BillStatus.SENT, BillStatus.REVISED, BillStatus.OVERDUE):
         raise HTTPException(status.HTTP_409_CONFLICT, "Payment proof can only be added to an unpaid bill")
     count = db.scalar(select(func.count()).select_from(PaymentProof).where(PaymentProof.bill_id == bill_id))
     if (count or 0) >= proofs.MAX_PROOFS_PER_BILL:
@@ -273,7 +281,7 @@ def decide_payment_proof(
     if proof.review_status != "SUBMITTED":
         raise HTTPException(status.HTTP_409_CONFLICT, "This payment proof has already been reviewed")
     previous_status = bill.status.value
-    if bill.status not in (BillStatus.SENT, BillStatus.REVISED):
+    if bill.status not in (BillStatus.SENT, BillStatus.REVISED, BillStatus.OVERDUE):
         raise HTTPException(status.HTTP_409_CONFLICT, "This bill is no longer awaiting payment review")
 
     approved = body.decision == "APPROVE"
@@ -281,8 +289,7 @@ def decide_payment_proof(
     proof.rejection_note = None if approved else body.note
     proof.reviewed_by = user.user_id
     proof.reviewed_at = now
-    if approved:
-        bill.status = BillStatus.PAID
+    bill.status = BillStatus.PAID if approved else overdue.unpaid_status(bill, manila_today(now))
     db.add(
         AuditLog(
             user_id=user.user_id,

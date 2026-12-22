@@ -24,12 +24,12 @@ class BillOut(BaseModel):
     status: str
     period_start: date
     period_end: date
-    previous_reading_kwh: Decimal
-    current_reading_kwh: Decimal
-    total_kwh: Decimal
-    rate_per_kwh: Decimal
-    electricity_charge: Decimal
-    total_amount: Decimal
+    previous_reading_kwh: Decimal | None
+    current_reading_kwh: Decimal | None
+    total_kwh: Decimal | None
+    rate_per_kwh: Decimal | None
+    electricity_charge: Decimal | None
+    total_amount: Decimal | None
     due_date: date | None
     sent_at: datetime | None
     provider_rate_per_kwh: Decimal | None = None
@@ -46,6 +46,7 @@ class UnitReadingOut(BaseModel):
     """One room in GET /v1/billing-periods/{id}/readings."""
 
     unit_id: uuid.UUID
+    assignment_id: uuid.UUID
     unit_name: str
     tenant_name: str
     tenant_contact: str | None  # the tenant's verified mobile, if they added one
@@ -53,7 +54,7 @@ class UnitReadingOut(BaseModel):
     current_kwh: Decimal | None  # latest accepted camera reading in the period; null if none yet
     captured_at: datetime | None  # when that photo was taken
     reading_error: str | None  # why current_kwh is missing
-    bill_status: Literal["NOT_SENT", "SENT"]
+    bill_status: Literal["NOT_SENT", "SENT", "PENDING_READING", "DRAFT"]
     bill_id: uuid.UUID | None  # the sent bill, if any
 
 
@@ -72,6 +73,12 @@ class CycleReadingsOut(BaseModel):
 ReasonText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=OVERHEAD_REASON_MAX)]
 Kwh = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=3)]
 Rate = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=4)]
+LandlordRate = Annotated[Decimal, Field(gt=0, le=Decimal("99.99"), max_digits=4, decimal_places=2)]
+
+
+class MainBillIn(BaseModel):
+    main_bill_amount: Annotated[Decimal, Field(gt=0, max_digits=12, decimal_places=2)]
+    main_meter_kwh: Annotated[Decimal, Field(gt=0, max_digits=12, decimal_places=3)]
 
 
 class OverheadIn(BaseModel):
@@ -83,6 +90,7 @@ class UnitBillIn(BaseModel):
     """One room's bill. Readings are optional: leave them out to use the camera's."""
 
     unit_id: uuid.UUID
+    assignment_id: uuid.UUID | None = None
     previous_kwh: Kwh | None = None
     current_kwh: Kwh | None = None  # typed by the landlord when the camera misread or had no reading
 
@@ -91,7 +99,7 @@ class IssueBillsIn(BaseModel):
     """POST /v1/billing-periods/{id}/bills: the same rate, reasons and due date for every
     room listed; each room's amount comes from its own readings."""
 
-    landlord_rate: Rate = Field(gt=0)
+    landlord_rate: LandlordRate
     provider_rate: Rate | None = None
     due_date: date
     overheads: list[OverheadIn] = Field(default=[], max_length=MAX_OVERHEADS)
@@ -99,9 +107,9 @@ class IssueBillsIn(BaseModel):
 
     @model_validator(mode="after")
     def _one_bill_per_room(self) -> "IssueBillsIn":
-        ids = [b.unit_id for b in self.bills]
+        ids = [(b.unit_id, b.assignment_id) for b in self.bills]
         if len(ids) != len(set(ids)):
-            raise ValueError("Each room can only appear once")
+            raise ValueError("Each room tenancy can only appear once")
         return self
 
 
@@ -141,11 +149,11 @@ class PaymentProofDecisionIn(BaseModel):
 
 class BillRevisionIn(BaseModel):
     current_reading_kwh: Kwh
-    rate_per_kwh: Rate = Field(gt=0)
+    rate_per_kwh: LandlordRate
     provider_rate_per_kwh: Rate | None = None
     due_date: date | None = None
     overheads: list[OverheadIn] = Field(default=[], max_length=MAX_OVERHEADS)
-    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 
 
 class IssuedBillOut(BaseModel):

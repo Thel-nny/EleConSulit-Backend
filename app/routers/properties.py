@@ -6,14 +6,18 @@ NOT here:
 """
 
 import uuid
+from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
+from app.core import email as mailer
 from app.core.clock import Now, manila_today
 from app.core.deps import DbSession, require_role
-from app.models import BillingPeriod, Property, Role, Room, User, UtilityRate
+from app.models import BillingPeriod, BillingPeriodStatus, Property, Role, Room, User, UtilityRate
 from app.schemas.properties import (
     BillingPeriodDates,
     BillingPeriodOut,
@@ -26,7 +30,7 @@ from app.schemas.properties import (
     RoomPatch,
     SubmeterIn,
 )
-from app.schemas.bills import CycleReadingsOut, IssueBillsIn, IssuedBillOut
+from app.schemas.bills import CycleReadingsOut, IssueBillsIn, IssuedBillOut, MainBillIn
 from app.schemas.units import PropertyOut
 from app.services.landlord_billing import bill_issuing as issuing
 from app.services.landlord_billing import billing_cycles as cycles
@@ -221,12 +225,43 @@ def remove_billing_period(period_id: uuid.UUID, user: LandlordUser, db: DbSessio
 
 
 @router.post("/billing-periods/{period_id}/close", response_model=BillingPeriodOut)
-def close_billing_period(period_id: uuid.UUID, user: LandlordUser, db: DbSession, now: Now) -> BillingPeriodOut:
+def close_billing_period(period_id: uuid.UUID, user: LandlordUser, db: DbSession, now: Now, background: BackgroundTasks) -> BillingPeriodOut:
     """Closes a cycle after its cutoff and returns the next one (prepared if needed)."""
     period, prop = cycles.get_period_for_landlord(db, user, period_id, for_update=True)
     following = cycles.close_period(db, period, prop, manila_today(now))
-    db.commit()
+    _save_drafts(db, prop, period, now, background)
     return cycles.periods_out(db, prop, [following])[0]
+
+
+def _save_drafts(db: Session, prop: Property, period: BillingPeriod, now: datetime, background: BackgroundTasks) -> None:
+    alerts = issuing.prepare_drafts(db, prop, period, now)
+    db.commit()
+    for message in alerts:
+        background.add_task(mailer.send_email, *message)
+
+
+@router.post("/billing-periods/{period_id}/drafts", response_model=CycleReadingsOut)
+def refresh_drafts(period_id: uuid.UUID, user: LandlordUser, db: DbSession, now: Now, background: BackgroundTasks):
+    """Retry missing boundaries after delayed readings are accepted."""
+    period, prop = cycles.get_period_for_landlord(db, user, period_id, for_update=True)
+    _save_drafts(db, prop, period, now, background)
+    return issuing.cycle_readings(db, prop, period, now)
+
+
+@router.put("/billing-periods/{period_id}/main-bill", response_model=BillingPeriodOut)
+def record_main_bill(period_id: uuid.UUID, body: MainBillIn, user: LandlordUser,
+                     db: DbSession, now: Now, background: BackgroundTasks):
+    period, prop = cycles.get_period_for_landlord(db, user, period_id, for_update=True)
+    if period.status == BillingPeriodStatus.BILLED:
+        raise HTTPException(409, "This billing cycle is already billed")
+    rate = (body.main_bill_amount / body.main_meter_kwh).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    if not 0 < rate < 100_000_000:
+        raise HTTPException(422, "Main bill rate is outside the supported range")
+    period.main_bill_amount = body.main_bill_amount
+    period.main_meter_kwh = body.main_meter_kwh
+    period.effective_rate_per_kwh = rate
+    _save_drafts(db, prop, period, now, background)
+    return cycles.periods_out(db, prop, [period])[0]
 
 
 # ---- Billing rooms from their readings ---------------------------------------------------
@@ -237,7 +272,7 @@ def cycle_readings(period_id: uuid.UUID, user: LandlordUser, db: DbSession, now:
     """Each billable room's readings for the cycle (from its ESP32-CAM), tenant and bill status.
     Works before the cutoff too: readings then run up to today."""
     period, prop = cycles.get_period_for_landlord(db, user, period_id)
-    return issuing.cycle_readings(db, prop, period, manila_today(now))
+    return issuing.cycle_readings(db, prop, period, now)
 
 
 @router.post(

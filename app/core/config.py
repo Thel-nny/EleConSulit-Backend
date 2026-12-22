@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import NonNegativeInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,6 +11,8 @@ class Settings(BaseSettings):
     app_name: str = "EleConSulit API"
     environment: str = "development"          # development | staging | production
 
+    # Unset until the due-date offset is approved. Zero means the day after the due date.
+    billing_overdue_offset_days: NonNegativeInt | None = None
     database_url: str
     jwt_secret: str
     jwt_algorithm: str = "HS256"

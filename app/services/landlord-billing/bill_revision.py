@@ -6,7 +6,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, Bill, BillOverhead, BillStatus, MeterReading, ReadingSource, ReadingStatus, User
+from app.models import AuditLog, Bill, BillOverhead, BillStatus, TenantAssignment, User
 from app.schemas.bills import BillRevisionIn
 
 PHP = Decimal("0.01")
@@ -14,8 +14,13 @@ KWH = Decimal("0.001")
 
 
 def revise_bill(db: Session, original: Bill, body: BillRevisionIn, user: User, now) -> Bill:
-    if original.status not in (BillStatus.SENT, BillStatus.PAID, BillStatus.REVISED):
+    db.refresh(original, with_for_update=True)
+    if original.status not in (BillStatus.SENT, BillStatus.PAID, BillStatus.REVISED, BillStatus.OVERDUE):
         raise HTTPException(status.HTTP_409_CONFLICT, "Only a finalized bill can be revised")
+    if body.current_reading_kwh is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Current reading is required")
+    if original.previous_reading_kwh is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Previous reading is not available")
     if body.current_reading_kwh < original.previous_reading_kwh:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Current reading cannot be below the previous reading")
 
@@ -28,20 +33,12 @@ def revise_bill(db: Session, original: Bill, body: BillRevisionIn, user: User, n
     if latest is None or latest.bill_id != original.bill_id:
         raise HTTPException(status.HTTP_409_CONFLICT, "Revise the latest bill version")
 
-    current_id = original.current_reading_id
     if body.current_reading_kwh != original.current_reading_kwh:
-        source = db.get(MeterReading, original.current_reading_id)
-        assert source is not None
-        reading = MeterReading(
-            submeter_id=source.submeter_id,
-            source=ReadingSource.MANUAL,
-            reading_kwh=body.current_reading_kwh.quantize(KWH),
-            status=ReadingStatus.ACCEPTED,
-            captured_at=now,
-        )
-        db.add(reading)
-        db.flush()
-        current_id = reading.reading_id
+        assignment = db.get(TenantAssignment, original.assignment_id)
+        if assignment is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Tenant assignment not found")
+        if assignment.end_date and assignment.end_date == original.period_end:
+            raise HTTPException(409, "The saved move-out reading is locked")
 
     consumed = (body.current_reading_kwh - original.previous_reading_kwh).quantize(KWH)
     total = (consumed * body.rate_per_kwh).quantize(PHP, rounding=ROUND_HALF_UP)
@@ -55,7 +52,8 @@ def revise_bill(db: Session, original: Bill, body: BillRevisionIn, user: User, n
         version=version,
         revises_bill_id=original.bill_id,
         previous_reading_id=original.previous_reading_id,
-        current_reading_id=current_id,
+        # Keep the capture and its photo as evidence. A corrected bill is not a new meter observation.
+        current_reading_id=original.current_reading_id,
         previous_reading_kwh=original.previous_reading_kwh,
         current_reading_kwh=body.current_reading_kwh,
         total_kwh=consumed,

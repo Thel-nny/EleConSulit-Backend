@@ -236,7 +236,7 @@ def periods_out(db: Session, prop: Property, periods: list[BillingPeriod]) -> li
     stats: dict[uuid.UUID, tuple[int, int, date | None, int, int]] = {}
     if ids:
         newer = aliased(Bill)
-        current = (Bill.status != BillStatus.SUPERSEDED) & ~select(newer.bill_id).where(
+        current = Bill.status.not_in((BillStatus.SUPERSEDED, BillStatus.PENDING_READING)) & ~select(newer.bill_id).where(
             newer.assignment_id == Bill.assignment_id,
             newer.billing_period_id == Bill.billing_period_id,
             newer.version > Bill.version,

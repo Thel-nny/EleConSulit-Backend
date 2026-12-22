@@ -60,6 +60,7 @@ class BillStatus(str, enum.Enum):
     SENT = "SENT"  # sent to tenant
     PAID = "PAID"  # payment confirmed by landlord
     SUPERSEDED = "SUPERSEDED"  # replaced by a newer version (never deleted)
+    REVISED = "REVISED"  # approved correction; the original SENT/PAID row remains unchanged
 
 
 class Bill(Base):
@@ -101,9 +102,14 @@ class Bill(Base):
     previous_reading_kwh: Mapped[Decimal] = mapped_column(Numeric(12, 3))
     current_reading_kwh: Mapped[Decimal] = mapped_column(Numeric(12, 3))
     total_kwh: Mapped[Decimal] = mapped_column(Numeric(12, 3))
-    rate_per_kwh: Mapped[Decimal] = mapped_column(Numeric(12, 4))
+    rate_per_kwh: Mapped[Decimal] = mapped_column(Numeric(12, 4))  # the landlord's rate, as charged
+    # The utility provider's rate shown next to it, so the tenant can compare (may be unknown).
+    provider_rate_per_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
     electricity_charge: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     total_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))  # charge + bill items
+    # Last day this bill covers. Null = the period's cutoff. Earlier when the landlord
+    # billed before the cutoff, using the latest reading so far.
+    period_end: Mapped[date | None] = mapped_column(Date)
 
     status: Mapped[BillStatus] = mapped_column(
         Enum(BillStatus, native_enum=False, length=20, create_constraint=True, name="bill_status"),
@@ -114,13 +120,28 @@ class Bill(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class BillOverhead(Base):
+    """A short reason the landlord gives for charging more than the provider's rate
+    (e.g. "Common area lights"). Up to 5 per bill, shown to the tenant on the bill.
+    Explanatory only: the bill's amount is always total_kwh x rate_per_kwh."""
+
+    __tablename__ = "bill_overheads"
+    __table_args__ = (UniqueConstraint("bill_id", "position"),)
+
+    overhead_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    bill_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("bills.bill_id", ondelete="CASCADE"), index=True)
+    position: Mapped[int] = mapped_column(SmallInteger)  # 1-5, the order the landlord entered them
+    reason: Mapped[str] = mapped_column(String(20))
+    amount_per_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))  # optional ₱/kWh it adds
+
+
 class PaymentProof(Base):
     """A photo or PDF the tenant uploads to show they paid a bill.
 
     The file is stored privately under settings.upload_dir (never served as a static
     file) under a random name. It can only be downloaded through a short-lived signed
     link, which only the bill's tenant and the property's landlord can get (never an
-    administrator). See app/services/payment_proofs.py.
+    administrator). See app/services/landlord-billing/payment_proofs.py.
     """
 
     __tablename__ = "payment_proofs"
@@ -134,3 +155,7 @@ class PaymentProof(Base):
     content_type: Mapped[str] = mapped_column(String(50))
     size_bytes: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    review_status: Mapped[str] = mapped_column(String(20), default="SUBMITTED")
+    rejection_note: Mapped[str | None] = mapped_column(String(255))
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.user_id", ondelete="RESTRICT"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

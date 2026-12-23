@@ -1,34 +1,46 @@
+from datetime import datetime
 from io import BytesIO
+import uuid
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image, UnidentifiedImageError
+from sqlalchemy.exc import IntegrityError
 
-from app.core.deps import get_verified_user
-from app.schemas.ocr import OCRProcessResponse
+from app.core.clock import Now, as_utc, manila_today
+from app.core.deps import DbSession, VerifiedUser
+from app.schemas.ocr import OCRProcessSavedResponse
+from app.services.access import get_room_for_user
 from app.services.ocr.pipeline import OCRModelUnavailableError, process_ocr_image
-
-from app.core.deps import DbSession, require_role
-from app.models import Role, User
-from typing import Annotated
+from app.services.ocr.readings import save_ocr_reading
+from app.services.ocr.validation import (
+    validate_image_dimensions,
+    validate_image_format,
+    validate_image_quality,
+    validate_timestamp,
+)
+from app.services.summary import manila_day_start_of
 
 
 router = APIRouter(
     prefix="/v1/ocr",
     tags=["ocr"],
-    dependencies=[Depends(get_verified_user)],
 )
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
-MAX_IMAGE_PIXELS = 20_000_000
-SUPPORTED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
 
 
-
-@router.post("/process", response_model=OCRProcessResponse)
-async def process_ocr(file: UploadFile = File(...)) -> OCRProcessResponse:
+@router.post("/process", response_model=OCRProcessSavedResponse)
+async def process_ocr(
+    user: VerifiedUser,
+    db: DbSession,
+    now: Now,
+    unit_id: uuid.UUID = Form(...),
+    captured_at: datetime | None = Form(default=None),
+    file: UploadFile = File(...),
+) -> OCRProcessSavedResponse:
     data = await file.read(MAX_IMAGE_BYTES + 1)
     if len(data) > MAX_IMAGE_BYTES:
         raise HTTPException(
@@ -38,18 +50,24 @@ async def process_ocr(file: UploadFile = File(...)) -> OCRProcessResponse:
     if not data:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The image is empty")
 
+    image_format = None
     try:
         with Image.open(BytesIO(data)) as uploaded:
-            if uploaded.format not in SUPPORTED_IMAGE_FORMATS:
+            try:
+                validate_image_format(uploaded.format)
+            except ValueError:
                 raise HTTPException(
                     status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
                     "Upload a JPG, PNG, or WebP image",
-                )
-            if uploaded.width * uploaded.height > MAX_IMAGE_PIXELS:
+                ) from None
+            image_format = uploaded.format
+            try:
+                validate_image_dimensions(uploaded.width, uploaded.height)
+            except ValueError:
                 raise HTTPException(
                     status.HTTP_413_CONTENT_TOO_LARGE,
                     "The image dimensions exceed the 20-megapixel limit",
-                )
+                ) from None
     except Image.DecompressionBombError:
         raise HTTPException(
             status.HTTP_413_CONTENT_TOO_LARGE,
@@ -67,11 +85,63 @@ async def process_ocr(file: UploadFile = File(...)) -> OCRProcessResponse:
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "The uploaded file is not a valid image",
         )
+    try:
+        validate_image_quality(image)
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            str(exc),
+        ) from exc
+
+    room = get_room_for_user(db, user, unit_id, manila_today(now))
+    if room.submeter is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "The selected unit does not have a submeter",
+        )
+
+    capture_timestamp = captured_at if captured_at is not None else as_utc(now)
+    try:
+        validate_timestamp(capture_timestamp, now=as_utc(now))
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            str(exc),
+        ) from exc
+    reading_time = as_utc(capture_timestamp)
+    if reading_time < manila_day_start_of(room.submeter.initial_reading_date):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "The capture time cannot be before the submeter's initial reading date",
+        )
 
     try:
-        return await run_in_threadpool(process_ocr_image, image)
+        result = await run_in_threadpool(process_ocr_image, image)
     except OCRModelUnavailableError as exc:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "The OCR model weights are unavailable",
         ) from exc
+
+    assert image_format is not None
+    try:
+        reading = save_ocr_reading(
+            db,
+            room.submeter.submeter_id,
+            data,
+            image_format,
+            reading_time,
+            result,
+        )
+    except IntegrityError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "A reading already exists for this unit at that capture time",
+        ) from exc
+
+    return OCRProcessSavedResponse(
+        reading_id=reading.reading_id,
+        reading_status=reading.status.value,
+        flag_reason=reading.flag_reason,
+        **result.model_dump(),
+    )

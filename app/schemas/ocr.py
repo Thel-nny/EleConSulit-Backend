@@ -1,3 +1,5 @@
+import uuid
+
 from pydantic import BaseModel, Field
 
 
@@ -25,3 +27,9 @@ class OCRProcessResponse(BaseModel):
     image_width: int = Field(gt=0)
     image_height: int = Field(gt=0)
     detections: list[OCRDetection]
+
+
+class OCRProcessSavedResponse(OCRProcessResponse):
+    reading_id: uuid.UUID
+    reading_status: str
+    flag_reason: str | None

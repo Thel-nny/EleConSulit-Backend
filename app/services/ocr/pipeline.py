@@ -1,4 +1,5 @@
 from threading import Lock
+from decimal import Decimal, InvalidOperation
 
 import numpy as np
 
@@ -10,7 +11,11 @@ from app.schemas.ocr import (
 )
 from app.services.ocr.preprocessing import preprocess_image
 from app.services.ocr.recognition import recognize_text_paddle
-from scripts.predict import detect_and_crop
+from app.services.ocr.validation import (
+    validate_candidate_agreement,
+    validate_detection_confidence,
+)
+from app.services.ocr.detection import detect_and_crop
 
 DETECTION_THRESHOLD = 0.5
 
@@ -33,6 +38,15 @@ def process_ocr_image(image: np.ndarray) -> OCRProcessResponse:
             )
         except FileNotFoundError as exc:
             raise OCRModelUnavailableError("Detector weights are not installed") from exc
+
+        detected_displays = [
+            detection
+            for detection in detected_displays
+            if validate_detection_confidence(
+                detection["confidence"],
+                threshold=DETECTION_THRESHOLD,
+            )
+        ]
 
         detections = []
         for detection in detected_displays:
@@ -64,14 +78,28 @@ def process_ocr_image(image: np.ndarray) -> OCRProcessResponse:
                     candidate[0].detection_confidence,
                 ),
             )
-            detections = [
-                OCRDetection(
-                    index=detection.index,
-                    bbox=detection.bbox,
-                    detection_confidence=detection.detection_confidence,
-                    readings={method: reading},
-                )
-            ]
+            agreement_candidates = []
+            for candidate in detection.readings.values():
+                try:
+                    value = Decimal(candidate.raw_text)
+                except InvalidOperation:
+                    continue
+                if value.is_finite():
+                    agreement_candidates.append(value)
+
+            try:
+                validate_candidate_agreement(agreement_candidates)
+            except ValueError:
+                detections = []
+            else:
+                detections = [
+                    OCRDetection(
+                        index=detection.index,
+                        bbox=detection.bbox,
+                        detection_confidence=detection.detection_confidence,
+                        readings={method: reading},
+                    )
+                ]
         else:
             detections = []
 

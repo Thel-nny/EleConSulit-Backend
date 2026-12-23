@@ -1,0 +1,124 @@
+import uuid
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.models import MeterReading, ReadingSource, ReadingStatus, Submeter
+from app.schemas.ocr import OCRProcessResponse
+from app.services.ocr.validation import (
+    validate_image_format,
+    validate_numeric_reading,
+    validate_ocr_confidence,
+    validate_reading_progression,
+)
+
+
+def save_ocr_reading(
+    db: Session,
+    submeter_id: uuid.UUID,
+    image_data: bytes,
+    image_format: str,
+    captured_at: datetime,
+    result: OCRProcessResponse,
+) -> MeterReading:
+    """Persist the best OCR value in meter_readings and store its source image locally."""
+    extension = validate_image_format(image_format)
+
+    reading_kwh, confidence, flag_reason = _extract_reading(result)
+    if flag_reason is not None:
+        reading_status = ReadingStatus.FLAGGED
+    else:
+        try:
+            validate_ocr_confidence(confidence)
+        except ValueError as exc:
+            reading_status = ReadingStatus.FLAGGED
+            flag_reason = str(exc)
+        else:
+            reading_status = ReadingStatus.ACCEPTED
+
+    if reading_kwh is not None:
+        submeter = db.get(Submeter, submeter_id)
+        if submeter is None:
+            raise ValueError(f"Submeter not found: {submeter_id}")
+        previous = db.scalar(
+            select(MeterReading)
+            .where(
+                MeterReading.submeter_id == submeter_id,
+                MeterReading.status == ReadingStatus.ACCEPTED,
+                MeterReading.reading_kwh.is_not(None),
+                MeterReading.captured_at < captured_at,
+            )
+            .order_by(MeterReading.captured_at.desc())
+            .limit(1)
+        )
+        previous_reading_kwh = (
+            previous.reading_kwh if previous is not None else submeter.initial_reading_kwh
+        )
+        try:
+            validate_reading_progression(previous_reading_kwh, reading_kwh)
+        except ValueError as exc:
+            reading_status = ReadingStatus.FLAGGED
+            if flag_reason is None:
+                flag_reason = str(exc)
+
+    reading_id = uuid.uuid4()
+    image_key = f"readings/{reading_id.hex}{extension}"
+    image_path = Path(settings.upload_dir).resolve() / image_key
+    image_path.parent.mkdir(parents=True, exist_ok=True)
+    image_path.write_bytes(image_data)
+
+    reading = MeterReading(
+        reading_id=reading_id,
+        submeter_id=submeter_id,
+        source=ReadingSource.FALLBACK_PHOTO,
+        reading_kwh=reading_kwh,
+        ocr_confidence=confidence,
+        status=reading_status,
+        flag_reason=flag_reason,
+        image_path=image_key,
+        captured_at=captured_at,
+    )
+    db.add(reading)
+    try:
+        db.commit()
+        db.refresh(reading)
+    except SQLAlchemyError:
+        db.rollback()
+        image_path.unlink(missing_ok=True)
+        raise
+
+    return reading
+
+
+def _extract_reading(
+    result: OCRProcessResponse,
+) -> tuple[Decimal | None, Decimal | None, str | None]:
+    candidates = [
+        (reading, detection.detection_confidence)
+        for detection in result.detections
+        for reading in detection.readings.values()
+        if reading.raw_text
+    ]
+    if not candidates:
+        return None, None, "OCR could not read a meter value"
+
+    recognized, _ = max(
+        candidates,
+        key=lambda item: (item[0].confidence, item[1]),
+    )
+    confidence = Decimal(str(recognized.confidence)).quantize(Decimal("0.01"))
+    try:
+        value = Decimal(recognized.raw_text)
+    except InvalidOperation:
+        return None, confidence, "OCR output is not a valid numeric meter reading"
+
+    try:
+        value = validate_numeric_reading(value)
+    except ValueError as exc:
+        return None, confidence, str(exc)
+    return value, confidence, None

@@ -4,6 +4,12 @@ import pandas as pd
 
 from app.services.forecasting.bayesian import train_bayesian_model
 from app.services.forecasting.degree_days import calculate_cdd
+from app.services.forecasting.evaluation import (
+    ALPHA,
+    compare_methods,
+    daily_average_baseline,
+    heldout_weather_cdd,
+)
 from app.services.forecasting.predictor import predict_consumption
 
 
@@ -23,6 +29,36 @@ EXPECTED_INTERVALS_PER_DAY = 96
 TEST_RATIO = 0.20
 
 MIN_TRAINING_DAYS = 14
+
+
+def split_held_out_cycles(
+    daily: pd.DataFrame,
+    test_ratio: float = TEST_RATIO,
+) -> tuple[pd.DataFrame, pd.DataFrame, list[pd.Period]]:
+    """Split chronologically and require held-out outcomes in two ended months."""
+    test_days = max(1, int(np.ceil(len(daily) * test_ratio)))
+    train = daily.iloc[:-test_days].copy()
+    test = daily.iloc[-test_days:].copy()
+
+    if len(train) < MIN_TRAINING_DAYS:
+        raise ValueError(
+            f"Only {len(train)} training days available. "
+            f"At least {MIN_TRAINING_DAYS} are required."
+        )
+
+    latest_observed_date = daily.index.max().date()
+    completed_cycles = sorted(
+        month
+        for month in test.index.to_period("M").unique()
+        if month.end_time.date() <= latest_observed_date
+    )
+    if len(completed_cycles) < 2:
+        raise ValueError(
+            "Held-out evidence must include daily outcomes from at least two "
+            f"completed calendar billing cycles; found {len(completed_cycles)}."
+        )
+
+    return train, test, completed_cycles
 
 
 def main():
@@ -200,20 +236,8 @@ def main():
         "°C",
     )
 
-    # 11. Chronological train/test split
-    test_days = max(
-        1,
-        int(np.ceil(len(daily) * TEST_RATIO)),
-    )
-
-    train = daily.iloc[:-test_days].copy()
-    test = daily.iloc[-test_days:].copy()
-
-    if len(train) < MIN_TRAINING_DAYS:
-        raise ValueError(
-            f"Only {len(train)} training days available. "
-            f"At least {MIN_TRAINING_DAYS} are required."
-        )
+    # 11. Chronological train/test split with at least two completed cycles.
+    train, test, completed_cycles = split_held_out_cycles(daily)
 
     print("\nTraining days:", len(train))
     print("Testing days:", len(test))
@@ -231,6 +255,10 @@ def main():
         "to",
         test.index.max().date(),
     )
+    print("Held-out completed billing cycles:")
+    for cycle in completed_cycles:
+        cycle_days = int((test.index.to_period("M") == cycle).sum())
+        print(f"  {cycle}: {cycle_days} held-out complete days")
 
     # 12. Train Bayesian Degree-Day Regression
     _, trace = train_bayesian_model(
@@ -240,31 +268,37 @@ def main():
         tune=2000,
     )
 
-    # 13. Predict testing period
+    # 13. Predict testing period without using its realized weather.
+    # Historical mean CDD is the available-weather fallback for this replay.
+    forecast_cdd = heldout_weather_cdd(train, test)
     forecast = predict_consumption(
         trace,
-        test["cdd"].to_numpy(),
+        forecast_cdd,
     )
 
-    # 14. Compare actual and predicted consumption
+    # 14. Compare both methods on identical held-out dates.
+    baseline_prediction = daily_average_baseline(
+        train["kWh"].to_numpy(),
+        len(test),
+    )
     results = pd.DataFrame({
         "date": test.index,
         "actual_kWh": test["kWh"].to_numpy(),
         "predicted_kWh": forecast["daily_mean"],
         "lower_90": forecast["daily_lower"],
         "upper_90": forecast["daily_upper"],
+        "baseline_daily_average_kWh": baseline_prediction,
         "temperature_C": test["Temperature"].to_numpy(),
-        "cdd": test["cdd"].to_numpy(),
+        "actual_cdd": test["cdd"].to_numpy(),
+        "forecast_cdd_used": forecast_cdd,
     })
 
     actual = results["actual_kWh"].to_numpy()
     predicted = results["predicted_kWh"].to_numpy()
-
-    mae = np.mean(np.abs(actual - predicted))
-
-    rmse = np.sqrt(
-        np.mean((actual - predicted) ** 2)
-    )
+    baseline = results["baseline_daily_average_kWh"].to_numpy()
+    results["model_absolute_error_kWh"] = np.abs(actual - predicted)
+    results["baseline_absolute_error_kWh"] = np.abs(actual - baseline)
+    comparison = compare_methods(actual, predicted, baseline)
 
     coverage = np.mean(
         (actual >= results["lower_90"])
@@ -275,9 +309,34 @@ def main():
     print("\nActual vs predicted:")
     print(results.to_string(index=False))
 
-    print("\nEvaluation:")
-    print(f"MAE: {mae:.4f} kWh")
-    print(f"RMSE: {rmse:.4f} kWh")
+    print("\nHeld-out evaluation:")
+    print(
+        f"Bayesian model MAE: {comparison['model_mae']:.4f} kWh; "
+        f"RMSE: {comparison['model_rmse']:.4f} kWh"
+    )
+    print(
+        f"Daily-average baseline MAE: {comparison['baseline_mae']:.4f} kWh; "
+        f"RMSE: {comparison['baseline_rmse']:.4f} kWh"
+    )
+    print(
+        "Paired Wilcoxon signed-rank test on daily absolute errors "
+        f"(two-sided, alpha={ALPHA:.2f}): "
+        f"W={comparison['wilcoxon_statistic']:.4f}, "
+        f"p={comparison['wilcoxon_p_value']:.6g}, "
+        f"nonzero pairs={comparison['nonzero_error_differences']}/"
+        f"{comparison['paired_days']}"
+    )
+    median_delta = comparison["median_model_minus_baseline_absolute_error"]
+    if comparison["significant_at_alpha"]:
+        if median_delta < 0:
+            direction = "model has lower paired absolute error"
+        elif median_delta > 0:
+            direction = "baseline has lower paired absolute error"
+        else:
+            direction = "median paired absolute errors are tied"
+        print(f"Result: statistically significant; {direction}.")
+    else:
+        print("Result: no statistically significant paired error difference.")
     print(f"90% interval coverage: {coverage:.2f}%")
 
     # 16. Save results

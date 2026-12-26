@@ -316,6 +316,10 @@ def test_unit_month_end_forecast(client, db, world, monkeypatch):
                 "total_lower": 9,
                 "total_upper": 11,
             },
+            "baseline_forecast": {
+                "daily_mean": 2,
+                "total_mean": 8,
+            },
             "weather_fallback_days": 11,
         }
 
@@ -335,8 +339,78 @@ def test_unit_month_end_forecast(client, db, world, monkeypatch):
         "projected_total_kwh": "17.000",
         "projected_total_lower_kwh": "16.000",
         "projected_total_upper_kwh": "18.000",
+        "daily_average_baseline_remaining_kwh": "8.000",
+        "daily_average_baseline_total_kwh": "15.000",
         "weather_fallback_days": 11,
     }
+
+
+def test_unit_forecast_evaluation_reports_both_methods_for_admin(client, db, world, monkeypatch):
+    world.room_a.property.latitude = Decimal("10.720200")
+    world.room_a.property.longitude = Decimal("122.562100")
+    db.commit()
+    add_reading(db, world.submeter_a, "1100", datetime(2026, 11, 30, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1102", datetime(2026, 12, 1, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1105", datetime(2026, 12, 2, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1107", datetime(2026, 12, 3, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1120", NOW)
+
+    async def fake_evaluation(readings, latitude, longitude):
+        assert latitude == 10.7202
+        assert longitude == 122.5621
+        assert readings["timestamp"].max() == datetime(2026, 12, 3, 2)
+        return {
+            "training_days": 20,
+            "test_days": 5,
+            "test_start": "2026-11-29",
+            "test_end": "2026-12-03",
+            "model_mae": 1.25,
+            "model_rmse": 1.5,
+            "baseline_mae": 2.25,
+            "baseline_rmse": 2.5,
+            "wilcoxon_statistic": 1.0,
+            "wilcoxon_p_value": 0.04,
+            "significant_at_alpha": True,
+            "paired_days": 5,
+            "nonzero_error_differences": 5,
+            "median_model_minus_baseline_absolute_error": -1.0,
+        }
+
+    monkeypatch.setattr("app.routers.units.evaluate_historical_readings", fake_evaluation)
+    response = client.post(
+        f"/v1/units/{world.room_a.room_id}/evaluate-forecast",
+        headers=auth_header(client, "admin@test.local"),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "training_days": 20,
+        "test_days": 5,
+        "test_start": "2026-11-29",
+        "test_end": "2026-12-03",
+        "model_mae_kwh": 1.25,
+        "model_rmse_kwh": 1.5,
+        "baseline_mae_kwh": 2.25,
+        "baseline_rmse_kwh": 2.5,
+        "wilcoxon_statistic": 1.0,
+        "wilcoxon_p_value": 0.04,
+        "alpha": 0.05,
+        "significant_at_alpha": True,
+        "paired_days": 5,
+        "nonzero_error_differences": 5,
+        "median_model_minus_baseline_absolute_error_kwh": -1.0,
+    }
+
+
+@pytest.mark.parametrize("email", ["tenant.a@test.local", "landlord.a@test.local"])
+def test_unit_forecast_evaluation_is_admin_only(client, world, email):
+    response = client.post(
+        f"/v1/units/{world.room_a.room_id}/evaluate-forecast",
+        headers=auth_header(client, email),
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Forbidden"
 
 
 def test_unit_forecast_requires_authorized_unit(client, world):

@@ -15,6 +15,8 @@ from app.services.forecasting.bayesian import (
     train_bayesian_model,
 )
 
+from app.services.forecasting.evaluation import daily_average_baseline
+
 from app.services.forecasting.weather import (
     fetch_daily_weather,
     fetch_temperature_forecast,
@@ -169,9 +171,17 @@ async def forecast_unit_consumption(
         trace,
         future_cdd.to_numpy(),
     )
+    baseline_daily = daily_average_baseline(
+        training_data["consumption"].to_numpy(),
+        len(future_dates),
+    )
 
     return {
         "forecast": forecast,
+        "baseline_forecast": {
+            "daily_mean": float(training_data["consumption"].mean()),
+            "total_mean": float(baseline_daily.sum()),
+        },
         "future_weather": future_weather,
         "weather_fallback_days": weather_fallback_days,
     }

@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 
 # Project directories
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 
 WEIGHTS = (
     ROOT

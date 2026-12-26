@@ -46,6 +46,11 @@ def _image_bytes() -> bytes:
     return output.getvalue()
 
 
+def _image_pixels(image_data: bytes) -> np.ndarray:
+    with Image.open(io.BytesIO(image_data)) as image:
+        return np.asarray(image.convert("RGB"))
+
+
 def _make_unit(db, landlord_id):
     property = Property(
         landlord_id=landlord_id,
@@ -128,9 +133,9 @@ def test_ocr_process_returns_detection_and_preprocessing_results(client, db, mon
     def recognize(image):
         assert image.shape == (3, 4, 3)
         return {
-            "raw_text": "123.4",
+            "raw_text": "00123.4",
             "confidence": 95.0,
-            "recognized_parts": ["123.4"],
+            "recognized_parts": ["00123.4"],
         }
 
     monkeypatch.setattr(pipeline, "detect_and_crop", detect)
@@ -159,9 +164,9 @@ def test_ocr_process_returns_detection_and_preprocessing_results(client, db, mon
                 "detection_confidence": 0.9,
                 "readings": {
                     "enhanced": {
-                        "raw_text": "123.4",
+                        "raw_text": "00123.4",
                         "confidence": 95.0,
-                        "recognized_parts": ["123.4"],
+                        "recognized_parts": ["00123.4"],
                     }
                 },
             }
@@ -175,7 +180,61 @@ def test_ocr_process_returns_detection_and_preprocessing_results(client, db, mon
     assert reading.status == ReadingStatus.ACCEPTED
     assert reading.source == ReadingSource.FALLBACK_PHOTO
     assert reading.captured_at.isoformat().startswith("2026-01-02T00:00:00")
-    assert (Path(settings.upload_dir) / reading.image_path).read_bytes() == image_data
+    saved_image = (Path(settings.upload_dir) / reading.image_path).read_bytes()
+    assert np.array_equal(_image_pixels(saved_image), _image_pixels(image_data))
+
+
+def test_ocr_process_flags_reading_with_wrong_meter_digit_count(client, db, monkeypatch):
+    user = make_user(db, "ocr-wrong-digits@test.local", Role.LANDLORD)
+    room = _make_unit(db, user.user_id)
+    image_data = _image_bytes()
+    monkeypatch.setattr(
+        "app.routers.ocr.process_ocr_image",
+        lambda image: OCRProcessResponse(
+            image_width=image.shape[1],
+            image_height=image.shape[0],
+            detections=[
+                {
+                    "index": 0,
+                    "bbox": {"x1": 1, "y1": 0, "x2": 3, "y2": 3},
+                    "detection_confidence": 0.9,
+                    "readings": {
+                        "enhanced": {
+                            "raw_text": "123.4",
+                            "confidence": 95.0,
+                            "recognized_parts": ["123.4"],
+                        }
+                    },
+                }
+            ],
+        ),
+    )
+
+    response = client.post(
+        "/v1/ocr/process",
+        headers=auth_header(client, "ocr-wrong-digits@test.local"),
+        data=_upload_fields(room),
+        files={"file": ("meter.png", image_data, "image/png")},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["reading_status"] == "FLAGGED"
+    assert response.json()["flag_reason"] == (
+        "OCR reading has 3 integer digits; expected 5"
+    )
+    reading = db.scalar(
+        select(MeterReading).where(
+            MeterReading.submeter_id == room.submeter.submeter_id
+        )
+    )
+    assert reading is not None
+    assert reading.reading_kwh == Decimal("123.400")
+    assert reading.status == ReadingStatus.FLAGGED
+    saved_image = (Path(settings.upload_dir) / reading.image_path).read_bytes()
+    assert np.array_equal(
+        _image_pixels(saved_image),
+        _image_pixels(image_data)[:, 1:3],
+    )
 
 
 def test_ocr_process_flags_low_confidence_value(client, db, monkeypatch):
@@ -193,9 +252,9 @@ def test_ocr_process_flags_low_confidence_value(client, db, monkeypatch):
                     "detection_confidence": 0.9,
                     "readings": {
                         "enhanced": {
-                            "raw_text": "123.4",
+                            "raw_text": "00123.4",
                             "confidence": 40.0,
-                            "recognized_parts": ["123.4"],
+                            "recognized_parts": ["00123.4"],
                         }
                     },
                 }
@@ -234,9 +293,9 @@ def test_ocr_process_flags_a_reading_below_the_initial_value(client, db, monkeyp
                     "detection_confidence": 0.9,
                     "readings": {
                         "enhanced": {
-                            "raw_text": "99.9",
+                            "raw_text": "00099.9",
                             "confidence": 95.0,
-                            "recognized_parts": ["99.9"],
+                            "recognized_parts": ["00099.9"],
                         }
                     },
                 }

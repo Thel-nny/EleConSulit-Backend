@@ -4,18 +4,24 @@ from decimal import Decimal
 import numpy as np
 import pytest
 
-from app.services.ocr import pipeline
+from app.services.ocr import detection, pipeline
 from app.services.ocr.validation import (
     validate_candidate_agreement,
     validate_image_dimensions,
     validate_image_format,
     validate_image_quality,
     validate_detection_confidence,
+    validate_display_digit_count,
     validate_numeric_reading,
     validate_ocr_confidence,
     validate_reading_progression,
     validate_timestamp,
 )
+from scripts import download_model
+
+
+def test_detector_uses_the_model_download_path():
+    assert detection.WEIGHTS == download_model.MODEL_PATH
 
 
 def test_validate_image_format_returns_extension_and_rejects_unsupported_format():
@@ -122,6 +128,13 @@ def test_validate_candidate_agreement_enforces_minimum_ratio():
     )
     with pytest.raises(ValueError, match="do not sufficiently agree"):
         validate_candidate_agreement([Decimal("123.4"), Decimal("123.5")])
+
+
+def test_display_digit_count_preserves_leading_zeroes_and_checks_integer_part():
+    validate_display_digit_count("00123.4", expected_digits=5)
+
+    with pytest.raises(ValueError, match="3 integer digits; expected 5"):
+        validate_display_digit_count("123.4", expected_digits=5)
 
 
 @pytest.mark.parametrize(

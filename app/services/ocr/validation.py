@@ -68,6 +68,19 @@ def validate_detection_confidence(
 
 
 # OCR Output Validation
+def validate_display_digit_count(raw_text: str, expected_digits: int) -> None:
+    integer_part = raw_text.strip().partition(".")[0]
+    if not integer_part.isascii() or not integer_part.isdecimal():
+        raise ValueError("OCR output is not a valid numeric meter reading")
+
+    actual_digits = len(integer_part)
+    if actual_digits != expected_digits:
+        raise ValueError(
+            f"OCR reading has {actual_digits} integer digits; "
+            f"expected {expected_digits}"
+        )
+
+
 def validate_numeric_reading(reading_kwh: Decimal) -> Decimal:
     if not reading_kwh.is_finite() or reading_kwh < 0 or reading_kwh > MAX_KWH:
         raise ValueError("OCR output is outside the valid meter-reading range")

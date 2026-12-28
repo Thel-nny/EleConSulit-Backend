@@ -19,6 +19,7 @@ from app.services.ocr.validation import (
     validate_ocr_confidence,
     validate_reading_progression,
 )
+from app.services.usage_recalculation import recalculate_bills_for_submeter
 
 
 def save_ocr_reading(
@@ -96,6 +97,15 @@ def save_ocr_reading(
     )
     db.add(reading)
     try:
+        db.flush()
+        if reading.status == ReadingStatus.ACCEPTED:
+            if submeter is None:
+                raise RuntimeError(f"Submeter not found for reading {reading.reading_id}")
+            recalculate_bills_for_submeter(
+                db,
+                submeter,
+                trigger_reading_id=reading.reading_id,
+            )
         db.commit()
         db.refresh(reading)
     except SQLAlchemyError:

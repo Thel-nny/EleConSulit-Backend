@@ -7,7 +7,7 @@ This repository contains:
 - the **FastAPI** server used by the mobile app, the admin web interface, and the ESP32-S3-CAM devices
 - the **database models and migrations** (SQLAlchemy + Alembic) for PostgreSQL / Neon
 - accounts and security: sign-in, sign-up with emailed codes, password reset by email or SMS, role-based access
-- room join codes (QR), tenant join requests, readings, summaries, bills, and private payment proofs
+- room join codes (QR), tenant join requests, readings, summaries, bills, and private payment proofs with landlord review and downloadable non-BIR payment acknowledgments
 - planned: the **OCR pipeline** (OpenCV + PaddleOCR), **forecasting** (Bayesian degree-day regression), and scheduled billing jobs
 
 The mobile app lives in a separate repository: [EleConSulit-Frontend](https://github.com/Thel-nny/EleConSulit-Frontend).

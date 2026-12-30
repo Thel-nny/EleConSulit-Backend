@@ -373,11 +373,81 @@ def test_paid_bill_takes_no_more_proof(client, db, world):
     assert upload(client, world.sent_bill).status_code == 409
 
 
+def test_approved_proof_issues_same_downloadable_acknowledgment(client, db, world):
+    proof_id = upload(client, world.sent_bill).json()["id"]
+    approval = client.post(
+        f"/v1/payment-proofs/{proof_id}/approve",
+        json={"payment_date": "2026-12-04"},
+        headers=auth_header(client, "landlord.a@test.local"),
+    )
+    assert approval.status_code == 200, approval.text
+    details = approval.json()
+    assert details["bill_id"] == str(world.sent_bill.bill_id)
+    assert details["amount"] == "1250.00"
+    assert details["payment_date"] == "2026-12-04"
+    assert details["payer_name"] == "Test Tenant"
+    assert details["payee_name"] == "Test Landlord"
+    assert details["issued_at"] == START.isoformat().replace("+00:00", "Z")
+
+    headers = auth_header(client, "tenant.a@test.local")
+    first = client.get(f"/v1/bills/{world.sent_bill.bill_id}/acknowledgment", headers=headers)
+    again = client.get(f"/v1/bills/{world.sent_bill.bill_id}/acknowledgment", headers=headers)
+    assert first.status_code == 200
+    assert first.content == again.content
+    assert first.headers["content-disposition"].endswith(".txt\"")
+    text = first.content.decode("utf-8")
+    assert f"Bill ID: {world.sent_bill.bill_id}" in text
+    assert "Amount: PHP 1250.00" in text
+    assert "Payment date: 2026-12-04" in text
+    assert "Payer: Test Tenant" in text
+    assert "Payee: Test Landlord" in text
+    assert f"Issued at (UTC): {START.isoformat().replace('+00:00', 'Z')}" in text
+    assert "non-BIR" in text
+
+    repeated_approval = client.post(
+        f"/v1/payment-proofs/{proof_id}/approve",
+        json={"payment_date": "2026-12-03"},
+        headers=auth_header(client, "landlord.a@test.local"),
+    )
+    assert repeated_approval.status_code == 200
+    assert repeated_approval.json() == details
+    assert world.sent_bill.status == BillStatus.PAID
+
+
+def test_pending_and_rejected_proofs_have_no_acknowledgment(client, world):
+    pending = upload(client, world.sent_bill).json()["id"]
+    tenant_headers = auth_header(client, "tenant.a@test.local")
+    ack_url = f"/v1/bills/{world.sent_bill.bill_id}/acknowledgment"
+    assert client.get(ack_url, headers=tenant_headers).status_code == 404
+
+    rejected = client.post(
+        f"/v1/payment-proofs/{pending}/reject",
+        headers=auth_header(client, "landlord.a@test.local"),
+    )
+    assert rejected.status_code == 204
+    assert client.get(ack_url, headers=tenant_headers).status_code == 404
+    assert client.post(
+        f"/v1/payment-proofs/{pending}/approve",
+        json={"payment_date": "2026-12-04"},
+        headers=auth_header(client, "landlord.a@test.local"),
+    ).status_code == 409
+
+
+def test_only_the_owning_landlord_can_approve_and_tenant_can_download(client, world):
+    proof_id = upload(client, world.sent_bill).json()["id"]
+    endpoint = f"/v1/payment-proofs/{proof_id}/approve"
+    body = {"payment_date": "2026-12-04"}
+    assert client.post(endpoint, json=body, headers=auth_header(client, "tenant.a@test.local")).status_code == 403
+    assert client.post(endpoint, json=body, headers=auth_header(client, "landlord.b@test.local")).status_code == 404
+    assert client.post(endpoint, json=body, headers=auth_header(client, "admin@test.local")).status_code == 403
+
+
 def test_files_are_stored_privately_under_random_names(client, world, proof_id):
     listed = client.get(
         f"/v1/bills/{world.sent_bill.bill_id}/payment-proofs", headers=auth_header(client, "tenant.a@test.local")
     ).json()
     assert [p["id"] for p in listed] == [proof_id]
+    assert listed[0]["status"] == "PENDING"
     assert "storage_key" not in listed[0]  # the path on disk is never sent
     from pathlib import Path
 

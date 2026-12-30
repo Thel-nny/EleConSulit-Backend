@@ -4,6 +4,8 @@ from decimal import Decimal
 
 from pydantic import BaseModel
 
+from app.models.billing import PaymentProofStatus
+
 # Amounts are sent as JSON strings ("1234.50"), never floats.
 
 
@@ -28,6 +30,7 @@ class BillOut(BaseModel):
 class PaymentProofOut(BaseModel):
     id: uuid.UUID
     bill_id: uuid.UUID
+    status: PaymentProofStatus
     content_type: str
     size_bytes: int
     uploaded_at: datetime
@@ -38,3 +41,17 @@ class PaymentProofLink(BaseModel):
     # <Image> or a browser can open it), only until expires_at, only for this user.
     url: str
     expires_at: datetime
+
+
+class PaymentProofApprovalIn(BaseModel):
+    payment_date: date
+
+
+class PaymentAcknowledgmentOut(BaseModel):
+    id: uuid.UUID
+    bill_id: uuid.UUID
+    amount: Decimal
+    payment_date: date
+    payer_name: str
+    payee_name: str
+    issued_at: datetime

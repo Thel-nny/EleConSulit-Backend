@@ -48,7 +48,7 @@ from app.schemas.bills import CycleReadingsOut, IssueBillsIn, IssuedBillOut, Uni
 from app.services.summary import manila_day_start_of
 
 from .billing_cycles import periods_out, provider_rate
-from .boundaries import boundary
+from .boundaries import boundary, tenancy_start
 
 KWH = Decimal("0.001")
 PHP = Decimal("0.01")
@@ -96,7 +96,7 @@ def _last_bill(db: Session, assignment: TenantAssignment, period: BillingPeriod)
     )
 
 
-def _previous(db: Session, assignment: TenantAssignment, submeter: Submeter, period: BillingPeriod) -> tuple[Decimal | None, uuid.UUID | None]:
+def _previous(db: Session, assignment: TenantAssignment, submeter: Submeter, period: BillingPeriod, since: datetime) -> tuple[Decimal | None, uuid.UUID | None]:
     last_bill = _last_bill(db, assignment, period)
     if last_bill is not None:
         return last_bill.current_reading_kwh, last_bill.current_reading_id
@@ -106,7 +106,7 @@ def _previous(db: Session, assignment: TenantAssignment, submeter: Submeter, per
             MeterReading.submeter_id == submeter.submeter_id,
             MeterReading.status == ReadingStatus.ACCEPTED,
             MeterReading.reading_kwh.is_not(None),
-            MeterReading.captured_at >= manila_day_start_of(assignment.start_date),
+            MeterReading.captured_at >= since,
             MeterReading.captured_at < manila_day_start_of(period.start_date),
         )
         .order_by(MeterReading.captured_at.desc())
@@ -114,16 +114,16 @@ def _previous(db: Session, assignment: TenantAssignment, submeter: Submeter, per
     )
     if before is not None:
         return before.reading_kwh, before.reading_id  # type: ignore[return-value]
-    if assignment.start_date <= submeter.initial_reading_date <= period.start_date:
+    if since <= manila_day_start_of(submeter.initial_reading_date) <= manila_day_start_of(period.start_date):
         return submeter.initial_reading_kwh, None
     return None, None
 
 
-def _current(db: Session, submeter: Submeter, period: BillingPeriod, until: date) -> tuple[MeterReading | None, str | None]:
+def _current(db: Session, submeter: Submeter, since: datetime, until: date) -> tuple[MeterReading | None, str | None]:
     """Latest accepted reading in the period up to `until`, or why there is none."""
     window = (
         MeterReading.submeter_id == submeter.submeter_id,
-        MeterReading.captured_at >= manila_day_start_of(period.start_date),
+        MeterReading.captured_at >= since,
         MeterReading.captured_at < manila_day_start_of(until + timedelta(days=1)),
     )
     accepted = db.scalar(
@@ -157,13 +157,16 @@ def billable_rooms(db: Session, prop: Property, period: BillingPeriod, now: date
             TenantAssignment.start_date <= until,
             or_(TenantAssignment.end_date.is_(None), TenantAssignment.end_date >= period.start_date),
         )
-        .order_by(Room.name, TenantAssignment.start_date.desc())
+        .order_by(Room.name, TenantAssignment.start_date.desc(),
+                  TenantAssignment.revoked_at.desc().nulls_first(), TenantAssignment.created_at.desc())
     ).all()
 
     out: list[BillableRoom] = []
     next_start = {}
     for room, submeter, assignment, tenant in rows:
-        if room.room_id in next_start and (not assignment.end_date or assignment.end_date >= next_start[room.room_id]):
+        # Same-day handoff: access ended before the replacement was approved.
+        handoff = assignment.revoked_at and assignment.end_date == next_start.get(room.room_id)
+        if not handoff and room.room_id in next_start and (not assignment.end_date or assignment.end_date >= next_start[room.room_id]):
             raise HTTPException(409, "Resolve overlapping tenancies before billing this room")
         next_start[room.room_id] = assignment.start_date
         bills = list(
@@ -176,6 +179,7 @@ def billable_rooms(db: Session, prop: Property, period: BillingPeriod, now: date
             )
         )
         saved = bills[0] if bills else None
+        since = tenancy_start(db, assignment)
         start = max(assignment.start_date, period.start_date)
         end = min(until, assignment.end_date or until)
         closed = today > period.end_date
@@ -183,27 +187,25 @@ def billable_rooms(db: Session, prop: Property, period: BillingPeriod, now: date
         if saved and saved.previous_reading_kwh is not None:
             previous_kwh, previous_id = saved.previous_reading_kwh, saved.previous_reading_id
         elif closed or start == assignment.start_date:
-            first = boundary(db, submeter, assignment, start, opening=True, now=now)
+            first = boundary(db, submeter, assignment, start, opening=True, now=now, since=since)
             previous_kwh, previous_id = (first.reading_kwh, first.reading_id) if first else (None, None)
             if first and start > assignment.start_date:
                 # The closing photo may carry a revised kWh value on the previous bill.
                 last = _last_bill(db, assignment, period)
                 if last and last.current_reading_id == first.reading_id:
                     previous_kwh = last.current_reading_kwh
-            if not first and submeter.initial_reading_date == start:
+            if not first and submeter.initial_reading_date == start and since <= manila_day_start_of(start):
                 previous_kwh = submeter.initial_reading_kwh
         else:
-            previous_kwh, previous_id = _previous(db, assignment, submeter, period)
+            previous_kwh, previous_id = _previous(db, assignment, submeter, period, since)
         if saved and saved.current_reading_id:
             current = db.get(MeterReading, saved.current_reading_id)
         elif closed or end == assignment.end_date:
-            current = boundary(db, submeter, assignment, end, opening=False, now=now)
+            current = boundary(db, submeter, assignment, end, opening=False, now=now, since=since)
             if not current:
                 error = "No camera reading yet this cycle."
         else:
-            current, error = _current(db, submeter, period, end)
-            if current and as_utc(current.captured_at) < manila_day_start_of(start):
-                current = None
+            current, error = _current(db, submeter, max(since, manila_day_start_of(start)), end)
         if previous_kwh is None:
             error = "Missing opening boundary reading."
         elif current and previous_id:
@@ -251,6 +253,10 @@ def cycle_readings(db: Session, prop: Property, period: BillingPeriod, now: date
             UnitReadingOut(
                 unit_id=r.room.room_id,
                 assignment_id=r.assignment.assignment_id,
+                period_start=max(period.start_date, r.assignment.start_date),
+                period_end=(r.sent_bill.period_end or period.end_date) if r.sent_bill else min(
+                    reading_date(period, today), r.assignment.end_date or period.end_date
+                ),
                 unit_name=r.room.name,
                 tenant_name=r.tenant.display_name,
                 tenant_contact=_format_mobile(r.tenant.mobile),

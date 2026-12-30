@@ -312,3 +312,32 @@ def test_landlord_cannot_approve_overlapping_room_occupancy(client, db, pending_
     assert client.post(f"/v1/join-requests/{request_id}/approve", headers=owner).status_code == 200
     assert client.post(f"/v1/join-requests/{second.json()['id']}/approve", headers=owner).status_code == 409
     assert db.query(TenantAssignment).filter_by(room_id=room.room_id).count() == 1
+
+
+def test_rotation_and_removal_revoke_access_immediately(client, db, pending_request):
+    room, code, request_id = pending_request
+    owner = auth_header(client, "landlord@test.local")
+    tenant = auth_header(client, "t@test.local")
+    invite = f"/v1/rooms/{room.room_id}/join-code"
+    fresh = client.post(invite, headers=owner).json()
+    assert client.post(f"/v1/join-requests/{request_id}/approve", headers=owner).status_code == 409
+    request = client.post("/v1/join-requests", json={"code": fresh["code"]}, headers=tenant).json()
+    assert client.post(f"/v1/join-requests/{request['id']}/approve", headers=owner).status_code == 200
+    assert client.post(invite, headers=owner).status_code == 409
+    assert client.post("/v1/join-codes/check", json={"code": fresh["code"]}).status_code == 404
+    info = client.get(f"/v1/properties/{room.property_id}/rooms", headers=owner).json()["rooms"][0]
+    assert info["tenant_name"] and info["assignment_id"]
+    removal = f"/v1/rooms/{room.room_id}/tenants/{info['assignment_id']}"
+    make_user(db, "other@test.local", Role.LANDLORD)
+    assert client.delete(removal, headers=auth_header(client, "other@test.local")).status_code == 404
+    assert client.delete(removal, headers=owner).status_code == 204
+    assert client.get("/v1/units", headers=tenant).json() == []
+    assert client.get(f"/v1/units/{room.room_id}/summary", headers=tenant).status_code == 404
+    assert client.post("/v1/join-requests", json={"code": fresh["code"]}, headers=tenant).status_code == 404
+    new = client.post(invite, headers=owner).json()
+    make_user(db, "replacement@test.local", Role.TENANT)
+    new_tenant = auth_header(client, "replacement@test.local")
+    req = client.post("/v1/join-requests", json={"code": new["code"]}, headers=new_tenant).json()
+    assert client.post(f"/v1/join-requests/{req['id']}/approve", headers=owner).status_code == 200
+    assert client.delete(removal, headers=owner).status_code == 404
+    assert len(client.get("/v1/units", headers=new_tenant).json()) == 1

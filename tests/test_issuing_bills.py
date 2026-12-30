@@ -789,9 +789,29 @@ def test_two_tenancies_in_cycle_require_distinct_assignments(client, db, world, 
     db.commit()
     assert client.post(url, headers=owner).status_code == 200
     unit = str(first.room_id)
+    rows = readings(client, world, world.closed).json()["units"]
+    dates = {r["assignment_id"]: (r["period_start"], r["period_end"]) for r in rows if r["unit_id"] == unit}
+    assert dates == {str(first.assignment_id): ("2026-05-16", "2026-05-30"),
+                     str(second.assignment_id): ("2026-06-02", "2026-06-15")}
+    assert send(client, world.closed, body({"unit_id": unit, "assignment_id": str(uuid.uuid4())})).status_code == 404
     assert send(client, world.closed, body({"unit_id": unit})).status_code == 409
     result = send(client, world.closed, body(*[
         {"unit_id": unit, "assignment_id": str(a.assignment_id)} for a in (first, second)
     ]))
     assert result.status_code == 201, result.text
     assert [Decimal(row["total_amount"]) for row in result.json()] == [320, 960]
+
+
+def test_handoff_excludes_earlier_occupant_from_running_cycle(client, db, world):
+    first = db.scalar(select(TenantAssignment).where(TenantAssignment.room_id == world.a1.room_id))
+    first.end_date = date(2026, 6, 20)
+    first.revoked_at = manila(first.end_date, 9)
+    next_tenant = make_user(db, "replacement@test.local", Role.TENANT)
+    second = TenantAssignment(room_id=first.room_id, tenant_id=next_tenant.user_id,
+                              start_date=first.end_date, created_at=NOW)
+    db.add(second)
+    _reading(db, world.a1.submeter, "1151", manila(first.end_date, 7))
+    db.commit()
+    rows = readings(client, world, world.running).json()["units"]
+    new = next(row for row in rows if row["assignment_id"] == str(second.assignment_id))
+    assert new["previous_kwh"] is None and new["current_kwh"] is None

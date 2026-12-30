@@ -109,8 +109,8 @@ def register_tenant(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "Please accept the Terms of Service and Privacy Policy",
         )
-    room = find_room_by_join_code(db, body.join_code)
-    if room is None:
+    room = find_room_by_join_code(db, body.join_code, lock=True)
+    if room is None or room.join_code_set_at is None:
         raise invalid_code()
     if body.mobile is not None:
         _check_number_can_be_texted(db, body.mobile, now)

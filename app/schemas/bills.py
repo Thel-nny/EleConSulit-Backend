@@ -47,6 +47,8 @@ class UnitReadingOut(BaseModel):
 
     unit_id: uuid.UUID
     assignment_id: uuid.UUID
+    period_start: date
+    period_end: date
     unit_name: str
     tenant_name: str
     tenant_contact: str | None  # the tenant's verified mobile, if they added one

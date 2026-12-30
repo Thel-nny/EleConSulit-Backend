@@ -59,6 +59,34 @@ class ReadingOut(BaseModel):
     source: str
 
 
+class OcrRecord(BaseModel):
+    id: uuid.UUID
+    captured_at: datetime
+    source: str
+    status: str
+    extracted_kwh: Decimal | None
+    corrected_kwh: Decimal | None
+    confidence: Decimal | None
+    flag_reason: str | None
+
+
+class ForecastRecord(BaseModel):
+    id: uuid.UUID
+    generated_at: datetime
+    period_start: date
+    period_end: date
+    status: str
+    consumption_to_date_kwh: Decimal | None
+    projected_kwh: Decimal | None
+    lower_php: Decimal | None
+    upper_php: Decimal | None
+
+
+class MeterHistory(BaseModel):
+    records: list[OcrRecord | ForecastRecord]
+    next_cursor: uuid.UUID | None = None
+
+
 class ReadingsPage(BaseModel):
     unit_id: uuid.UUID
     # The dates actually returned (Manila calendar days, inclusive). They can be narrower

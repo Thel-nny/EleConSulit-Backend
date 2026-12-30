@@ -6,16 +6,19 @@ NOT here:
 """
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core import email as mailer
-from app.core.clock import Now, manila_today
+from app.core.clock import Now, as_utc, manila_today
+from app.core.config import settings
+from app.services.access import _active
+from app.models import Device, MeterReading, ReadingSource, ReadingStatus, Submeter, TenantAssignment
 from app.core.deps import DbSession, require_role
 from app.models import BillingPeriod, BillingPeriodStatus, Property, Role, Room, User, UtilityRate
 from app.schemas.properties import (
@@ -31,9 +34,11 @@ from app.schemas.properties import (
     SubmeterIn,
 )
 from app.schemas.bills import CycleReadingsOut, IssueBillsIn, IssuedBillOut, MainBillIn
-from app.schemas.units import PropertyOut
+from app.schemas.units import MeterHistory, PropertyOut
+from app.services.meter_history import meter_history
 from app.services.landlord_billing import bill_issuing as issuing
 from app.services.landlord_billing import billing_cycles as cycles
+from app.services.capacity import check_capacity
 from app.services.properties import (
     ensure_room_name_free,
     get_property_for_landlord,
@@ -80,8 +85,9 @@ def my_properties(user: LandlordUser, db: DbSession) -> list[PropertyOut]:
 
 
 @router.post("/properties", response_model=PropertyDetail, status_code=status.HTTP_201_CREATED)
-def register_property(body: PropertyIn, user: LandlordUser, db: DbSession) -> PropertyDetail:
+def register_property(body: PropertyIn, user: LandlordUser, db: DbSession, now: Now) -> PropertyDetail:
     """Registers a property under the signed-in landlord, with its billing settings."""
+    check_capacity(db, user, None, now)
     prop = Property(property_id=uuid.uuid4(), landlord_id=user.user_id, **body.model_dump())
     db.add(prop)
     db.commit()
@@ -109,12 +115,66 @@ def utility_providers(_user: LandlordUser, db: DbSession) -> list[str]:
     return list(db.scalars(select(UtilityRate.provider).distinct().order_by(UtilityRate.provider)))
 
 
+@router.get("/properties/{property_id}/rooms")
+def room_management(property_id: uuid.UUID, user: LandlordUser, db: DbSession, now: Now):
+    prop = get_property_for_landlord(db, user, property_id)
+    # Only successful captures from the currently paired device count as device activity.
+    latest = select(func.max(MeterReading.captured_at)).where(
+        MeterReading.submeter_id == Submeter.submeter_id, MeterReading.device_id == Device.device_id,
+        MeterReading.source == ReadingSource.DEVICE, MeterReading.status == ReadingStatus.ACCEPTED,
+        MeterReading.reading_kwh.is_not(None), MeterReading.captured_at <= now,
+    ).correlate(Submeter, Device).scalar_subquery()
+    rows = db.execute(
+        select(Room, Submeter.submeter_id, Device, latest, TenantAssignment.assignment_id, User)
+        .select_from(Room)
+        .outerjoin(Submeter, Submeter.room_id == Room.room_id)
+        .outerjoin(Device, Device.submeter_id == Submeter.submeter_id)
+        .outerjoin(TenantAssignment, (TenantAssignment.room_id == Room.room_id) & _active(manila_today(now)))
+        .outerjoin(User, User.user_id == TenantAssignment.tenant_id)
+        .where(Room.property_id == prop.property_id).order_by(Room.name)
+    )
+    result = []
+    cutoff = now - timedelta(minutes=settings.reading_stale_after_minutes)
+    for room, meter, device, captured, assignment_id, tenant in rows:
+        last = as_utc(captured) if captured else None
+        if not meter:
+            health = "NO_METER"
+        elif not device:
+            health = "UNPAIRED"
+        elif device.key_revoked_at:
+            health = "DISABLED"
+        elif not last:
+            health = "WAITING"
+        elif last < cutoff:
+            health = "STALE"
+        else:
+            health = "READING"
+        result.append(dict(id=room.room_id, name=room.name, health=health, last_reading=last,
+                           tenant_name=tenant.display_name if tenant else None, assignment_id=assignment_id,
+                           has_invite=room.join_code_set_at is not None))
+    return dict(id=prop.property_id, name=prop.name, address=prop.address, rooms=result)
+
+
+@router.get("/properties/{property_id}/rooms/{room_id}/history")
+def room_history(
+    property_id: uuid.UUID, room_id: uuid.UUID, user: LandlordUser, db: DbSession,
+    kind: Literal["ocr", "forecasts"], through: date | None = None,
+    cursor: uuid.UUID | None = None, limit: int = Query(10, ge=1, le=50),
+) -> MeterHistory:
+    prop = get_property_for_landlord(db, user, property_id)
+    room = get_room_in_property(db, prop, room_id)
+    if room.submeter is None:
+        return MeterHistory(records=[])
+    return meter_history(db, room.submeter.submeter_id, kind, through, cursor, limit)
+
+
 # ---- Rooms and submeters -----------------------------------------------------------------
 
 
 @router.post("/properties/{property_id}/rooms", response_model=RoomOut, status_code=status.HTTP_201_CREATED)
 def add_room(property_id: uuid.UUID, body: RoomIn, user: LandlordUser, db: DbSession, now: Now) -> RoomOut:
     prop = get_property_for_landlord(db, user, property_id)
+    check_capacity(db, user, prop, now)
     ensure_room_name_free(db, prop, body.name)
     if body.submeter is not None:
         _check_reading_date(body.submeter, now)

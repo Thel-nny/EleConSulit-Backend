@@ -461,3 +461,62 @@ def test_only_landlords_maintain_properties(client, landlords, email):
 
 def test_signed_out_users_are_refused(client, landlords):
     assert client.post("/v1/properties", json=PROPERTY).status_code == 401
+
+
+def test_subscription_slots_are_scoped_and_expire(client, db, landlords):
+    owner = auth_header(client, "landlord.a@test.local")
+    admin = auth_header(client, "admin@test.local")
+    prop = register(client, "landlord.a@test.local")
+    assert client.post("/v1/properties", json=PROPERTY, headers=owner).status_code == 403
+    rooms = f"/v1/properties/{prop['id']}/rooms"
+    for n in range(5):
+        assert client.post(rooms, json={"name": str(n)}, headers=owner).status_code == 201
+    assert client.post(rooms, json={"name": "6"}, headers=owner).status_code == 403
+    for suffix in ["", "?property_id=" + prop["id"]]:
+        for _ in range(2):
+            assert client.post("/v1/subscriptions" + suffix, headers=owner).json()["pending"]
+        url = "/v1/admin/subscriptions"
+        pending = client.get(url, headers=admin).json()
+        assert len(pending) == 1
+        body = {"expires_at": "2026-06-12T12:00:00Z"}
+        url += "/" + pending[0]["id"]
+        assert client.put(url, json=body, headers=owner).status_code == 403
+        assert client.put(url, json=body, headers=admin).status_code == 200
+        assert client.put(url, json=body, headers=admin).status_code == 409
+        if not suffix:
+            second = register(client, "landlord.a@test.local", name="Other")
+            assert client.post(rooms, json={"name": "6"}, headers=owner).status_code == 403
+    assert client.post(rooms, json={"name": "6"}, headers=owner).status_code == 201
+    assert client.get("/v1/capacity?property_id=" + second["id"], headers=owner).json()["limit"] == 5
+    app.dependency_overrides[get_now] = lambda: NOW.replace(day=14)
+    assert client.get("/v1/capacity", headers=owner).json()["limit"] == 1
+    assert len(client.get(rooms, headers=owner).json()["rooms"]) == 6
+
+
+def test_room_health_only_counts_recent_accepted_device_readings(client, db, landlords):
+    from datetime import timedelta
+    from app.models import Device
+    owner = auth_header(client, "landlord.a@test.local")
+    prop = register(client, "landlord.a@test.local")
+    url = f"/v1/properties/{prop['id']}/rooms"
+    room = client.post(url, json={"name": "204", "submeter": SUBMETER}, headers=owner).json()
+    assert client.get(url, headers=auth_header(client, "landlord.b@test.local")).status_code == 404
+
+    def health():
+        return client.get(url, headers=owner).json()["rooms"][0]["health"]
+
+    assert health() == "UNPAIRED"
+    meter = uuid.UUID(room["submeter"]["id"])
+    device = Device(submeter_id=meter, serial_number="camera", device_key_hash="a" * 64)
+    db.add(device)
+    db.flush()
+    db.add(MeterReading(submeter_id=meter, source=ReadingSource.MANUAL, reading_kwh=1235,
+                        captured_at=NOW, status=ReadingStatus.ACCEPTED))
+    db.commit()
+    assert health() == "WAITING"
+    db.add(MeterReading(submeter_id=meter, device_id=device.device_id, source=ReadingSource.DEVICE,
+                        reading_kwh=1235, captured_at=NOW - timedelta(minutes=1), status=ReadingStatus.ACCEPTED))
+    db.commit()
+    assert health() == "READING"
+    app.dependency_overrides[get_now] = lambda: NOW + timedelta(days=2)
+    assert health() == "STALE"

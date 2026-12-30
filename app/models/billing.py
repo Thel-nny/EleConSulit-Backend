@@ -62,6 +62,12 @@ class BillStatus(str, enum.Enum):
     SUPERSEDED = "SUPERSEDED"  # replaced by a newer version (never deleted)
 
 
+class PaymentProofStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
 class Bill(Base):
     """A tenant's bill for one billing period.
 
@@ -133,4 +139,38 @@ class PaymentProof(Base):
     storage_key: Mapped[str] = mapped_column(String(255), unique=True)
     content_type: Mapped[str] = mapped_column(String(50))
     size_bytes: Mapped[int] = mapped_column(Integer)
+    status: Mapped[PaymentProofStatus] = mapped_column(
+        Enum(
+            PaymentProofStatus,
+            native_enum=False,
+            length=10,
+            create_constraint=True,
+            name="payment_proof_status",
+        ),
+        default=PaymentProofStatus.PENDING,
+        server_default=PaymentProofStatus.PENDING.value,
+    )
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.user_id", ondelete="RESTRICT"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    payment_date: Mapped[date | None] = mapped_column(Date)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PaymentAcknowledgment(Base):
+    """Immutable snapshot of a payment acknowledgment issued after proof approval."""
+
+    __tablename__ = "payment_acknowledgments"
+    __table_args__ = (
+        UniqueConstraint("bill_id"),
+        UniqueConstraint("proof_id"),
+    )
+
+    acknowledgment_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    bill_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("bills.bill_id", ondelete="RESTRICT"))
+    proof_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("payment_proofs.proof_id", ondelete="RESTRICT"))
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    payment_date: Mapped[date] = mapped_column(Date)
+    payer_name: Mapped[str] = mapped_column(String(201))
+    payee_name: Mapped[str] = mapped_column(String(201))
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    disclaimer: Mapped[str] = mapped_column(String(255))

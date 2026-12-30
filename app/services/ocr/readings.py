@@ -25,6 +25,7 @@ from app.services.usage_recalculation import recalculate_bills_for_submeter
 def save_ocr_reading(
     db: Session,
     submeter_id: uuid.UUID,
+    device_id: uuid.UUID,
     image_data: bytes,
     image_format: str,
     captured_at: datetime,
@@ -87,7 +88,8 @@ def save_ocr_reading(
     reading = MeterReading(
         reading_id=reading_id,
         submeter_id=submeter_id,
-        source=ReadingSource.FALLBACK_PHOTO,
+        device_id=device_id,
+        source=ReadingSource.DEVICE,
         reading_kwh=reading_kwh,
         ocr_confidence=confidence,
         status=reading_status,

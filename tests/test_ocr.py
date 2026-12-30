@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.models import (
+    Device,
     MeterReading,
     MeterType,
     Property,
@@ -68,13 +69,20 @@ def _make_unit(db, landlord_id):
         initial_reading_date=date(2026, 1, 1),
     )
     db.add_all([property, room, submeter])
+    db.flush()
+    device = Device(
+        submeter_id=submeter.submeter_id,
+        serial_number=f"ESP-{uuid.uuid4()}",
+        device_key_hash=uuid.uuid4().hex * 2,
+    )
+    db.add(device)
     db.commit()
-    return room
+    return room, device
 
 
-def _upload_fields(room):
+def _upload_fields(device):
     return {
-        "unit_id": str(room.room_id),
+        "device_id": str(device.device_id),
         "captured_at": "2026-01-02T00:00:00Z",
     }
 
@@ -82,7 +90,7 @@ def _upload_fields(room):
 def test_ocr_process_requires_verified_login(client, db, monkeypatch):
     response = client.post(
         "/v1/ocr/process",
-        data={"unit_id": str(uuid.uuid4())},
+        data={"device_id": str(uuid.uuid4())},
         files={"file": ("meter.png", _image_bytes(), "image/png")},
     )
     assert response.status_code == 401
@@ -91,13 +99,13 @@ def test_ocr_process_requires_verified_login(client, db, monkeypatch):
     response = client.post(
         "/v1/ocr/process",
         headers=auth_header(client, "ocr-unverified@test.local"),
-        data={"unit_id": str(uuid.uuid4())},
+        data={"device_id": str(uuid.uuid4())},
         files={"file": ("meter.png", _image_bytes(), "image/png")},
     )
     assert response.status_code == 403
 
     user = make_user(db, "ocr@test.local", Role.LANDLORD)
-    room = _make_unit(db, user.user_id)
+    room, device = _make_unit(db, user.user_id)
     monkeypatch.setattr(
         "app.routers.ocr.process_ocr_image",
         lambda image: OCRProcessResponse(
@@ -107,7 +115,7 @@ def test_ocr_process_requires_verified_login(client, db, monkeypatch):
     response = client.post(
         "/v1/ocr/process",
         headers=auth_header(client, "ocr@test.local"),
-        data=_upload_fields(room),
+        data=_upload_fields(device),
         files={"file": ("meter.png", _image_bytes(), "image/png")},
     )
     assert response.status_code == 200
@@ -116,7 +124,7 @@ def test_ocr_process_requires_verified_login(client, db, monkeypatch):
 
 def test_ocr_process_returns_detection_and_preprocessing_results(client, db, monkeypatch):
     user = make_user(db, "ocr-result@test.local", Role.LANDLORD)
-    room = _make_unit(db, user.user_id)
+    room, device = _make_unit(db, user.user_id)
     image_data = _image_bytes()
 
     def detect(image, threshold):
@@ -145,7 +153,7 @@ def test_ocr_process_returns_detection_and_preprocessing_results(client, db, mon
     response = client.post(
         "/v1/ocr/process",
         headers=auth_header(client, "ocr-result@test.local"),
-        data=_upload_fields(room),
+        data=_upload_fields(device),
         files={"file": ("meter.png", image_data, "image/png")},
     )
 
@@ -178,7 +186,8 @@ def test_ocr_process_returns_detection_and_preprocessing_results(client, db, mon
     assert reading.reading_kwh == Decimal("123.400")
     assert reading.ocr_confidence == Decimal("95.00")
     assert reading.status == ReadingStatus.ACCEPTED
-    assert reading.source == ReadingSource.FALLBACK_PHOTO
+    assert reading.device_id == device.device_id
+    assert reading.source == ReadingSource.DEVICE
     assert reading.captured_at.isoformat().startswith("2026-01-02T00:00:00")
     saved_image = (Path(settings.upload_dir) / reading.image_path).read_bytes()
     assert np.array_equal(_image_pixels(saved_image), _image_pixels(image_data))
@@ -186,7 +195,7 @@ def test_ocr_process_returns_detection_and_preprocessing_results(client, db, mon
 
 def test_ocr_process_flags_reading_with_wrong_meter_digit_count(client, db, monkeypatch):
     user = make_user(db, "ocr-wrong-digits@test.local", Role.LANDLORD)
-    room = _make_unit(db, user.user_id)
+    room, device = _make_unit(db, user.user_id)
     image_data = _image_bytes()
     monkeypatch.setattr(
         "app.routers.ocr.process_ocr_image",
@@ -213,7 +222,7 @@ def test_ocr_process_flags_reading_with_wrong_meter_digit_count(client, db, monk
     response = client.post(
         "/v1/ocr/process",
         headers=auth_header(client, "ocr-wrong-digits@test.local"),
-        data=_upload_fields(room),
+        data=_upload_fields(device),
         files={"file": ("meter.png", image_data, "image/png")},
     )
 
@@ -239,7 +248,7 @@ def test_ocr_process_flags_reading_with_wrong_meter_digit_count(client, db, monk
 
 def test_ocr_process_flags_low_confidence_value(client, db, monkeypatch):
     user = make_user(db, "ocr-low-confidence@test.local", Role.LANDLORD)
-    room = _make_unit(db, user.user_id)
+    room, device = _make_unit(db, user.user_id)
     monkeypatch.setattr(
         "app.routers.ocr.process_ocr_image",
         lambda image: OCRProcessResponse(
@@ -265,7 +274,7 @@ def test_ocr_process_flags_low_confidence_value(client, db, monkeypatch):
     response = client.post(
         "/v1/ocr/process",
         headers=auth_header(client, "ocr-low-confidence@test.local"),
-        data=_upload_fields(room),
+        data=_upload_fields(device),
         files={"file": ("meter.png", _image_bytes(), "image/png")},
     )
 
@@ -280,7 +289,7 @@ def test_ocr_process_flags_low_confidence_value(client, db, monkeypatch):
 
 def test_ocr_process_flags_a_reading_below_the_initial_value(client, db, monkeypatch):
     user = make_user(db, "ocr-decreasing@test.local", Role.LANDLORD)
-    room = _make_unit(db, user.user_id)
+    room, device = _make_unit(db, user.user_id)
     monkeypatch.setattr(
         "app.routers.ocr.process_ocr_image",
         lambda image: OCRProcessResponse(
@@ -306,7 +315,7 @@ def test_ocr_process_flags_a_reading_below_the_initial_value(client, db, monkeyp
     response = client.post(
         "/v1/ocr/process",
         headers=auth_header(client, "ocr-decreasing@test.local"),
-        data=_upload_fields(room),
+        data=_upload_fields(device),
         files={"file": ("meter.png", _image_bytes(), "image/png")},
     )
 
@@ -318,7 +327,7 @@ def test_ocr_process_flags_a_reading_below_the_initial_value(client, db, monkeyp
 def test_ocr_process_cannot_write_to_another_landlords_unit(client, db, monkeypatch):
     make_user(db, "ocr-owner@test.local", Role.LANDLORD)
     other = make_user(db, "ocr-other@test.local", Role.LANDLORD)
-    room = _make_unit(db, other.user_id)
+    room, device = _make_unit(db, other.user_id)
     monkeypatch.setattr(
         "app.routers.ocr.process_ocr_image",
         lambda _image: pytest.fail("OCR should not run for an inaccessible unit"),
@@ -327,7 +336,28 @@ def test_ocr_process_cannot_write_to_another_landlords_unit(client, db, monkeypa
     response = client.post(
         "/v1/ocr/process",
         headers=auth_header(client, "ocr-owner@test.local"),
-        data=_upload_fields(room),
+        data=_upload_fields(device),
+        files={"file": ("meter.png", _image_bytes(), "image/png")},
+    )
+
+    assert response.status_code == 404
+    assert db.scalar(select(MeterReading)) is None
+
+
+def test_ocr_process_rejects_an_unpaired_device(client, db, monkeypatch):
+    user = make_user(db, "ocr-unpaired@test.local", Role.LANDLORD)
+    _, device = _make_unit(db, user.user_id)
+    device.submeter_id = None
+    db.commit()
+    monkeypatch.setattr(
+        "app.routers.ocr.process_ocr_image",
+        lambda _image: pytest.fail("OCR should not run for an unpaired device"),
+    )
+
+    response = client.post(
+        "/v1/ocr/process",
+        headers=auth_header(client, "ocr-unpaired@test.local"),
+        data=_upload_fields(device),
         files={"file": ("meter.png", _image_bytes(), "image/png")},
     )
 
@@ -387,7 +417,7 @@ def test_ocr_process_returns_only_highest_confidence_reading(monkeypatch):
 
 def test_ocr_process_reports_missing_model(client, db, monkeypatch):
     user = make_user(db, "ocr-unavailable@test.local", Role.LANDLORD)
-    room = _make_unit(db, user.user_id)
+    room, device = _make_unit(db, user.user_id)
 
     def unavailable(image):
         assert image.shape == (3, 4, 3)
@@ -397,7 +427,7 @@ def test_ocr_process_reports_missing_model(client, db, monkeypatch):
     response = client.post(
         "/v1/ocr/process",
         headers=auth_header(client, "ocr-unavailable@test.local"),
-        data=_upload_fields(room),
+        data=_upload_fields(device),
         files={"file": ("meter.png", _image_bytes(), "image/png")},
     )
 
@@ -412,7 +442,7 @@ def test_ocr_process_rejects_invalid_and_oversized_images(client, db):
     invalid = client.post(
         "/v1/ocr/process",
         headers=headers,
-        data={"unit_id": str(uuid.uuid4())},
+        data={"device_id": str(uuid.uuid4())},
         files={"file": ("meter.png", b"not an image", "image/png")},
     )
     assert invalid.status_code == 422
@@ -420,7 +450,7 @@ def test_ocr_process_rejects_invalid_and_oversized_images(client, db):
     oversized = client.post(
         "/v1/ocr/process",
         headers=headers,
-        data={"unit_id": str(uuid.uuid4())},
+        data={"device_id": str(uuid.uuid4())},
         files={"file": ("meter.png", b"x" * (5 * 1024 * 1024 + 1), "image/png")},
     )
     assert oversized.status_code == 413

@@ -7,10 +7,12 @@ import numpy as np
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image, UnidentifiedImageError
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.clock import Now, as_utc, manila_today
 from app.core.deps import DbSession, VerifiedUser
+from app.models import Device, Room, Submeter, TenantAssignment
 from app.schemas.ocr import OCRProcessSavedResponse
 from app.services.access import get_room_for_user
 from app.services.ocr.pipeline import OCRModelUnavailableError, process_ocr_image
@@ -37,7 +39,7 @@ async def process_ocr(
     user: VerifiedUser,
     db: DbSession,
     now: Now,
-    unit_id: uuid.UUID = Form(...),
+    device_id: uuid.UUID = Form(...),
     captured_at: datetime | None = Form(default=None),
     file: UploadFile = File(...),
 ) -> OCRProcessSavedResponse:
@@ -93,12 +95,13 @@ async def process_ocr(
             str(exc),
         ) from exc
 
-    room = get_room_for_user(db, user, unit_id, manila_today(now))
-    if room.submeter is None:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "The selected unit does not have a submeter",
-        )
+    device = db.get(Device, device_id)
+    if device is None or device.submeter_id is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    submeter = db.get(Submeter, device.submeter_id)
+    if submeter is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    get_room_for_user(db, user, submeter.room_id, manila_today(now))
 
     capture_timestamp = captured_at if captured_at is not None else as_utc(now)
     try:
@@ -109,7 +112,7 @@ async def process_ocr(
             str(exc),
         ) from exc
     reading_time = as_utc(capture_timestamp)
-    if reading_time < manila_day_start_of(room.submeter.initial_reading_date):
+    if reading_time < manila_day_start_of(submeter.initial_reading_date):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "The capture time cannot be before the submeter's initial reading date",
@@ -127,7 +130,8 @@ async def process_ocr(
     try:
         reading = save_ocr_reading(
             db,
-            room.submeter.submeter_id,
+            submeter.submeter_id,
+            device.device_id,
             data,
             image_format,
             reading_time,

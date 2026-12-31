@@ -1,0 +1,177 @@
+import hashlib
+import secrets
+import uuid
+from datetime import datetime
+from typing import Any
+
+from fastapi import HTTPException, status
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.models import AuditLog, Device, MeterReading, Property, Room, Submeter, User
+from app.schemas.admin import AdminDeviceOut, DeviceIn
+
+
+def new_device_key() -> tuple[str, str]:
+    """A random key for the ESP32 and the SHA-256 hex digest that is stored."""
+    key = secrets.token_urlsafe(32)
+    return key, hashlib.sha256(key.encode()).hexdigest()
+
+
+def list_devices(db: Session, device_id: uuid.UUID | None = None) -> list[AdminDeviceOut]:
+    last_upload = (
+        select(MeterReading.device_id, func.max(MeterReading.received_at).label("last_upload_at"))
+        .where(MeterReading.device_id.is_not(None))
+        .group_by(MeterReading.device_id)
+        .subquery()
+    )
+    stmt = (
+        select(Device, Room, Property, last_upload.c.last_upload_at)
+        .outerjoin(Submeter, Submeter.submeter_id == Device.submeter_id)
+        .outerjoin(Room, Room.room_id == Submeter.room_id)
+        .outerjoin(Property, Property.property_id == Room.property_id)
+        .outerjoin(last_upload, last_upload.c.device_id == Device.device_id)
+        .order_by(Device.serial_number)
+    )
+    if device_id is not None:
+        stmt = stmt.where(Device.device_id == device_id)
+    return [
+        AdminDeviceOut(
+            id=device.device_id,
+            serial_number=device.serial_number,
+            unit_id=room.room_id if room else None,
+            unit_name=room.name if room else None,
+            property_name=prop.name if prop else None,
+            firmware_version=device.firmware_version,
+            key_revoked=device.key_revoked_at is not None,
+            last_seen_at=device.last_seen_at,
+            last_upload_at=last_upload_at,
+        )
+        for device, room, prop, last_upload_at in db.execute(stmt)
+    ]
+
+
+def device_out(db: Session, device_id: uuid.UUID) -> AdminDeviceOut:
+    return list_devices(db, device_id)[0]
+
+
+def _conflict(detail: str) -> HTTPException:
+    return HTTPException(status.HTTP_409_CONFLICT, detail=detail)
+
+
+def _locked_device(db: Session, device_id: uuid.UUID) -> Device:
+    # Lock the row so two admins cannot change the same device at once.
+    device = db.scalar(select(Device).where(Device.device_id == device_id).with_for_update())
+    if device is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Device not found")
+    return device
+
+
+def _pairing(db: Session, submeter_id: uuid.UUID | None) -> dict[str, Any] | None:
+    """The submeter and room a device is paired with, for audit records and messages."""
+    if submeter_id is None:
+        return None
+    room = db.scalar(select(Room).join(Submeter).where(Submeter.submeter_id == submeter_id))
+    return {
+        "submeter_id": str(submeter_id),
+        "unit_id": str(room.room_id) if room else None,
+        "unit_name": room.name if room else None,
+    }
+
+
+def _audit(
+    db: Session,
+    admin: User,
+    action: str,
+    device: Device,
+    old_value: dict[str, Any] | None,
+    new_value: dict[str, Any] | None,
+    reason: str | None = None,
+) -> None:
+    db.add(
+        AuditLog(
+            user_id=admin.user_id,
+            action=action,
+            entity_type="device",
+            entity_id=device.device_id,
+            old_value=old_value,
+            new_value=new_value,
+            reason=reason,
+        )
+    )
+
+
+def register_device(db: Session, admin: User, body: DeviceIn) -> tuple[Device, str]:
+    """Adds an unpaired device. Returns the raw key, which is never stored or shown again."""
+    serial = body.serial_number
+    if db.scalar(select(Device).where(Device.serial_number == serial)) is not None:
+        raise _conflict(f"A device with serial number {serial} is already registered")
+
+    key, key_hash = new_device_key()
+    device = Device(serial_number=serial, device_key_hash=key_hash, firmware_version=body.firmware_version)
+    db.add(device)
+    try:
+        db.flush()
+    except IntegrityError:  # another admin registered the same serial at the same moment
+        db.rollback()
+        raise _conflict(f"A device with serial number {serial} is already registered") from None
+    _audit(
+        db,
+        admin,
+        "device.registered",
+        device,
+        None,
+        {"serial_number": serial, "firmware_version": body.firmware_version},
+    )
+    return device, key
+
+
+def bind_device(db: Session, admin: User, device_id: uuid.UUID, unit_id: uuid.UUID) -> Device:
+    """Pairs a device with the unit's submeter. A conflict keeps the original pairing."""
+    device = _locked_device(db, device_id)
+    if device.key_revoked_at is not None:
+        raise _conflict("This device's key is revoked, so it cannot be paired")
+    if device.submeter_id is not None:
+        current = _pairing(db, device.submeter_id) or {}
+        raise _conflict(f"This device is already paired with {current.get('unit_name')}. Unpair it first")
+
+    submeter = db.scalar(select(Submeter).where(Submeter.room_id == unit_id).with_for_update())
+    if submeter is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="This unit has no submeter set up")
+    taken = db.scalar(select(Device).where(Device.submeter_id == submeter.submeter_id))
+    if taken is not None:
+        raise _conflict(f"This unit already has device {taken.serial_number}. Unpair it first")
+
+    device.submeter_id = submeter.submeter_id
+    try:
+        db.flush()
+    except IntegrityError:  # another device was paired with this submeter at the same moment
+        db.rollback()
+        raise _conflict("This unit was just paired with another device. Reload and try again") from None
+    _audit(db, admin, "device.bound", device, None, _pairing(db, submeter.submeter_id))
+    return device
+
+
+def unbind_device(db: Session, admin: User, device_id: uuid.UUID, reason: str) -> Device:
+    device = _locked_device(db, device_id)
+    if device.submeter_id is None:
+        raise _conflict("This device is not paired with a unit")
+    old = _pairing(db, device.submeter_id)
+    device.submeter_id = None
+    _audit(db, admin, "device.unbound", device, old, None, reason)
+    db.flush()
+    return device
+
+
+def revoke_device_key(db: Session, admin: User, device_id: uuid.UUID, reason: str, now: datetime) -> Device:
+    """Stops the key from working and frees the unit for a replacement device."""
+    device = _locked_device(db, device_id)
+    if device.key_revoked_at is not None:
+        raise _conflict("This device's key is already revoked")
+    old = {"key_revoked": False, "pairing": _pairing(db, device.submeter_id)}
+    device.key_revoked_at = now
+    device.submeter_id = None
+    _audit(db, admin, "device.key_revoked", device, old, {"key_revoked": True, "pairing": None}, reason)
+    db.flush()
+    return device

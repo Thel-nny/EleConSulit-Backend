@@ -3,32 +3,26 @@ from datetime import datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import select
 
+from app.core.clock import Now
 from app.core.deps import DbSession, require_role
-from app.models import (
-    AuditLog,
-    Device,
-    MeterReading,
-    Property,
-    ReadingStatus,
-    Role,
-    Room,
-    Submeter,
-    User,
-    UtilityRate,
-)
+from app.models import AuditLog, ReadingStatus, Role, User, UtilityRate
 from app.schemas.admin import (
     AdminDeviceOut,
     AdminReadingDetail,
     AdminReadingOut,
     AuditLogOut,
+    BindIn,
+    DeviceCreatedOut,
+    DeviceIn,
+    DeviceReasonIn,
     RateIn,
     RateOut,
     ReviewIn,
     ReviewOut,
 )
-from app.services import reading_review
+from app.services import device_admin, reading_review
 
 AdminUser = Annotated[User, Depends(require_role(Role.ADMIN))]
 
@@ -173,31 +167,37 @@ def list_audit_logs(
 
 @router.get("/devices", response_model=list[AdminDeviceOut])
 def list_devices(db: DbSession) -> list[AdminDeviceOut]:
-    last_upload = (
-        select(MeterReading.device_id, func.max(MeterReading.received_at).label("last_upload_at"))
-        .where(MeterReading.device_id.is_not(None))
-        .group_by(MeterReading.device_id)
-        .subquery()
-    )
-    rows = db.execute(
-        select(Device, Room, Property, last_upload.c.last_upload_at)
-        .outerjoin(Submeter, Submeter.submeter_id == Device.submeter_id)
-        .outerjoin(Room, Room.room_id == Submeter.room_id)
-        .outerjoin(Property, Property.property_id == Room.property_id)
-        .outerjoin(last_upload, last_upload.c.device_id == Device.device_id)
-        .order_by(Device.serial_number)
-    )
-    return [
-        AdminDeviceOut(
-            id=device.device_id,
-            serial_number=device.serial_number,
-            unit_id=room.room_id if room else None,
-            unit_name=room.name if room else None,
-            property_name=prop.name if prop else None,
-            firmware_version=device.firmware_version,
-            key_revoked=device.key_revoked_at is not None,
-            last_seen_at=device.last_seen_at,
-            last_upload_at=last_upload_at,
-        )
-        for device, room, prop, last_upload_at in rows
-    ]
+    return device_admin.list_devices(db)
+
+
+@router.post("/devices", response_model=DeviceCreatedOut, status_code=status.HTTP_201_CREATED)
+def register_device(body: DeviceIn, admin: AdminUser, db: DbSession) -> DeviceCreatedOut:
+    device, key = device_admin.register_device(db, admin, body)
+    db.commit()
+    out = device_admin.device_out(db, device.device_id)
+    return DeviceCreatedOut(**out.model_dump(), device_key=key)
+
+
+@router.post("/devices/{device_id}/bind", response_model=AdminDeviceOut)
+def bind_device(device_id: uuid.UUID, body: BindIn, admin: AdminUser, db: DbSession) -> AdminDeviceOut:
+    device_admin.bind_device(db, admin, device_id, body.unit_id)
+    db.commit()
+    return device_admin.device_out(db, device_id)
+
+
+@router.post("/devices/{device_id}/unbind", response_model=AdminDeviceOut)
+def unbind_device(
+    device_id: uuid.UUID, body: DeviceReasonIn, admin: AdminUser, db: DbSession
+) -> AdminDeviceOut:
+    device_admin.unbind_device(db, admin, device_id, body.reason)
+    db.commit()
+    return device_admin.device_out(db, device_id)
+
+
+@router.post("/devices/{device_id}/revoke", response_model=AdminDeviceOut)
+def revoke_device_key(
+    device_id: uuid.UUID, body: DeviceReasonIn, admin: AdminUser, db: DbSession, now: Now
+) -> AdminDeviceOut:
+    device_admin.revoke_device_key(db, admin, device_id, body.reason, now)
+    db.commit()
+    return device_admin.device_out(db, device_id)

@@ -100,3 +100,36 @@ class AdminDeviceOut(BaseModel):
     key_revoked: bool
     last_seen_at: datetime | None
     last_upload_at: datetime | None  # received_at of its newest reading
+
+
+class DeviceIn(BaseModel):
+    serial_number: str = Field(min_length=1, max_length=60)
+    firmware_version: str | None = Field(default=None, max_length=20)
+
+    @field_validator("serial_number")
+    @classmethod
+    def serial_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Enter the device's serial number")
+        return value
+
+
+class DeviceCreatedOut(AdminDeviceOut):
+    device_key: str  # shown only in this response; load it onto the ESP32
+
+
+class BindIn(BaseModel):
+    unit_id: uuid.UUID
+
+
+class DeviceReasonIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=255)
+
+    @field_validator("reason")
+    @classmethod
+    def reason_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Enter a reason")
+        return value

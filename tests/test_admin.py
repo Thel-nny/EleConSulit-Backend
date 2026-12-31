@@ -2,13 +2,19 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models import (
     AuditLog,
+    Bill,
+    BillingPeriod,
+    BillStatus,
     Device,
     MeterReading,
     MeterType,
@@ -18,6 +24,8 @@ from app.models import (
     Role,
     Room,
     Submeter,
+    TenantAssignment,
+    User,
 )
 from tests.conftest import auth_header, make_user
 
@@ -205,3 +213,118 @@ def test_devices_show_room_and_last_upload(client: TestClient, world: World):
     assert device["property_name"] == "Demo House"
     assert device["key_revoked"] is False
     assert device["last_upload_at"] is not None
+
+
+# Meter image
+
+JPEG = b"\xff\xd8\xff\xe0" + b"meter" * 20
+
+
+@pytest.fixture
+def uploads(tmp_path, monkeypatch) -> Path:
+    folder = tmp_path / "uploads"
+    (folder / "readings").mkdir(parents=True)
+    (folder / "readings" / "sample.jpg").write_bytes(JPEG)
+    monkeypatch.setattr(settings, "upload_dir", str(folder))
+    return folder
+
+
+def image(client: TestClient, reading_id: uuid.UUID, email: str = ADMIN):
+    return client.get(f"/v1/admin/readings/{reading_id}/image", headers=auth_header(client, email))
+
+
+def test_image_is_served_privately(client: TestClient, world: World, uploads: Path):
+    res = image(client, world.flagged.reading_id)
+    assert res.status_code == 200
+    assert res.content == JPEG
+    assert res.headers["content-type"] == "image/jpeg"
+    assert res.headers["cache-control"] == "private, no-store"
+
+
+@pytest.mark.parametrize("stored", [None, "readings/missing.jpg", "../outside.jpg", "readings/notes.txt"])
+def test_image_404_when_missing_unsafe_or_not_an_image(
+    client: TestClient, db: Session, world: World, uploads: Path, stored: str | None
+):
+    (uploads.parent / "outside.jpg").write_bytes(JPEG)
+    (uploads / "readings" / "notes.txt").write_text("not an image")
+    world.flagged.image_path = stored
+    db.commit()
+    res = image(client, world.flagged.reading_id)
+    assert res.status_code == 404
+    assert res.json()["detail"] == "This reading has no image"
+
+
+def test_image_of_unknown_reading_is_404(client: TestClient, world: World, uploads: Path):
+    assert image(client, uuid.uuid4()).status_code == 404
+
+
+def test_image_is_admin_only(client: TestClient, world: World, uploads: Path):
+    url = f"/v1/admin/readings/{world.flagged.reading_id}/image"
+    assert client.get(url).status_code == 401
+    for email in ("landlord@test.local", "tenant@test.local"):
+        assert image(client, world.flagged.reading_id, email).status_code == 403
+
+
+# Effects of a decision
+
+
+def unit_summary(client: TestClient, world: World) -> dict:
+    unit_id = client.get("/v1/admin/readings", headers=auth_header(client, ADMIN)).json()[0]["unit_id"]
+    res = client.get(f"/v1/units/{unit_id}/summary", headers=auth_header(client, "landlord@test.local"))
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def test_approval_is_counted_in_consumption(client: TestClient, world: World):
+    before = unit_summary(client, world)
+    assert Decimal(before["cumulative_kwh"]) == Decimal("1203.1")
+    assert before["has_pending_review"] is True
+
+    review(client, world.flagged.reading_id, decision="CORRECT", reason="Misread digit", corrected_kwh="1204.5")
+    after = unit_summary(client, world)
+    assert Decimal(after["cumulative_kwh"]) == Decimal("1204.5")
+
+
+def test_rejection_is_left_out_of_consumption(client: TestClient, world: World):
+    review(client, world.flagged.reading_id, decision="REJECT", reason="Blurry")
+    assert Decimal(unit_summary(client, world)["cumulative_kwh"]) == Decimal("1203.1")
+
+
+def test_decisions_do_not_change_sent_or_paid_bills(client: TestClient, db: Session, world: World):
+    tenant = db.scalar(select(User).where(User.email == "tenant@test.local"))
+    submeter = db.get(Submeter, world.accepted[1].submeter_id)
+    assert tenant is not None and submeter is not None
+    room = db.get(Room, submeter.room_id)
+    assert room is not None
+    tenancy = TenantAssignment(tenant_id=tenant.user_id, room_id=room.room_id, start_date=date(2026, 12, 1))
+    db.add(tenancy)
+    db.flush()
+    bills = []
+    for start, bill_status in ((date(2026, 11, 1), BillStatus.PAID), (date(2026, 12, 1), BillStatus.SENT)):
+        period = BillingPeriod(property_id=room.property_id, start_date=start, end_date=start + timedelta(days=29))
+        db.add(period)
+        db.flush()
+        bill = Bill(
+            assignment_id=tenancy.assignment_id,
+            billing_period_id=period.billing_period_id,
+            current_reading_id=world.accepted[1].reading_id,
+            previous_reading_kwh=Decimal("1000"),
+            current_reading_kwh=Decimal("1203.1"),
+            total_kwh=Decimal("203.1"),
+            rate_per_kwh=Decimal("12.5"),
+            electricity_charge=Decimal("2538.75"),
+            total_amount=Decimal("2538.75"),
+            status=bill_status,
+        )
+        db.add(bill)
+        bills.append(bill)
+    db.commit()
+
+    def snapshot() -> list[tuple]:
+        db.expire_all()
+        return [(b.status, b.current_reading_kwh, b.total_kwh, b.total_amount) for b in bills]
+
+    before = snapshot()
+    review(client, world.flagged.reading_id, decision="CORRECT", reason="Misread digit", corrected_kwh="1204.5")
+    review(client, world.unreadable.reading_id, decision="REJECT", reason="Lens blocked")
+    assert snapshot() == before

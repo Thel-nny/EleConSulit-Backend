@@ -7,21 +7,34 @@ from sqlalchemy import select
 
 from app.core.clock import Now, as_utc
 from app.core.deps import DbSession, require_role
-from app.models import AuditLog, ReadingStatus, Role, User, UtilityRate
+from app.models import (
+    AuditLog,
+    Device,
+    DeviceAlert,
+    Property,
+    ReadingStatus,
+    Role,
+    Room,
+    User,
+    UtilityRate,
+)
 from app.schemas.admin import (
     AdminDeviceOut,
     AdminReadingDetail,
     AdminReadingOut,
+    AlertDetail,
     AlertOut,
     AuditLogOut,
     BindIn,
     DeviceCreatedOut,
     DeviceIn,
     DeviceReasonIn,
+    HeartbeatOut,
     RateIn,
     RateOut,
     ReviewIn,
     ReviewOut,
+    UploadReceipt,
 )
 from app.services import device_admin, device_health, reading_review
 
@@ -209,6 +222,27 @@ def revoke_device_key(
 # Alerts
 
 
+def _alert_out(
+    alert: DeviceAlert, device: Device, room: Room | None, prop: Property | None, email: str | None
+) -> AlertOut:
+    return AlertOut(
+        id=alert.alert_id,
+        alert_type=alert.alert_type.value,
+        severity=alert.severity.value,
+        message=alert.message,
+        details=alert.details,
+        device_id=device.device_id,
+        device_serial=device.serial_number,
+        unit_id=room.room_id if room else None,
+        unit_name=room.name if room else None,
+        property_id=prop.property_id if prop else None,
+        property_name=prop.name if prop else None,
+        opened_at=as_utc(alert.opened_at),
+        resolved_at=as_utc(alert.resolved_at) if alert.resolved_at else None,
+        resolved_by_email=email,
+    )
+
+
 @router.get("/alerts", response_model=list[AlertOut])
 def list_alerts(
     db: DbSession,
@@ -216,22 +250,46 @@ def list_alerts(
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ) -> list[AlertOut]:
     """Newest first, with the device and the room and property it was installed in."""
-    return [
-        AlertOut(
-            id=alert.alert_id,
-            alert_type=alert.alert_type.value,
-            severity=alert.severity.value,
-            message=alert.message,
-            details=alert.details,
-            device_id=device.device_id,
-            device_serial=device.serial_number,
-            unit_id=room.room_id if room else None,
-            unit_name=room.name if room else None,
-            property_id=prop.property_id if prop else None,
-            property_name=prop.name if prop else None,
-            opened_at=as_utc(alert.opened_at),
-            resolved_at=as_utc(alert.resolved_at) if alert.resolved_at else None,
-            resolved_by_email=email,
-        )
-        for alert, device, room, prop, email in device_health.list_alerts(db, which, limit)
-    ]
+    return [_alert_out(*row) for row in device_health.list_alerts(db, which, limit)]
+
+
+@router.get("/alerts/{alert_id}", response_model=AlertDetail)
+def get_alert(alert_id: uuid.UUID, db: DbSession, now: Now) -> AlertDetail:
+    """One alert with the device's recorded telemetry, last upload and what is missing or stale."""
+    rows = device_health.list_alerts(db, "all", 1, alert_id)
+    if not rows:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Alert not found")
+    alert, device = rows[0][0], rows[0][1]
+    heartbeats = device_health.recent_heartbeats(db, device.device_id)
+    upload = device_health.last_upload(db, device.device_id)
+    latest = heartbeats[0] if heartbeats else None
+    return AlertDetail(
+        **_alert_out(*rows[0]).model_dump(),
+        device=device_admin.device_out(db, device.device_id, now),
+        heartbeats=[
+            HeartbeatOut(
+                received_at=as_utc(hb.received_at),
+                reported_at=as_utc(hb.reported_at) if hb.reported_at else None,
+                battery_pct=hb.battery_pct,
+                board_temp_c=hb.board_temp_c,
+                wifi_rssi=hb.wifi_rssi,
+                firmware_version=hb.firmware_version,
+            )
+            for hb in heartbeats
+        ],
+        last_upload=None
+        if upload is None
+        else UploadReceipt(
+            reading_id=upload.reading_id,
+            captured_at=as_utc(upload.captured_at),
+            received_at=as_utc(upload.received_at),
+            status=upload.status.value,
+        ),
+        telemetry_status=device_health.freshness(
+            latest.received_at if latest else None, device_health.HEARTBEAT_LIMIT, now
+        ),
+        upload_status=device_health.freshness(
+            upload.received_at if upload else None, device_health.UPLOAD_LIMIT, now
+        ),
+        missing_values=device_health.missing_values(latest),
+    )

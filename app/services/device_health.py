@@ -15,12 +15,14 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.clock import as_utc
 from app.models import (
     AlertSeverity,
     AlertType,
     Device,
     DeviceAlert,
     DeviceHeartbeat,
+    MeterReading,
     Property,
     Room,
     Submeter,
@@ -29,6 +31,10 @@ from app.models import (
 from app.schemas.devices import HeartbeatIn
 
 ConnectionState = Literal["ONLINE", "MISSING_UPLOADS", "OFFLINE"]
+Freshness = Literal["fresh", "stale", "none"]
+
+# Telemetry fields that can be missing from a heartbeat.
+TELEMETRY_FIELDS = ("battery_pct", "board_temp_c", "wifi_rssi")
 
 # Same limits as the admin web: no heartbeat for an hour is offline, and two missed
 # 30-minute captures in a row count as missing uploads.
@@ -184,7 +190,10 @@ def open_alert_counts(db: Session, device_ids: list[uuid.UUID]) -> dict[uuid.UUI
 
 
 def list_alerts(
-    db: Session, which: Literal["open", "resolved", "all"], limit: int
+    db: Session,
+    which: Literal["open", "resolved", "all"],
+    limit: int,
+    alert_id: uuid.UUID | None = None,
 ) -> list[tuple[DeviceAlert, Device, Room | None, Property | None, str | None]]:
     """Alerts with their device and the room and property they were raised for, newest first."""
     stmt = (
@@ -194,9 +203,46 @@ def list_alerts(
         .outerjoin(Property, Property.property_id == DeviceAlert.property_id)
         .outerjoin(User, User.user_id == DeviceAlert.resolved_by)
     )
+    if alert_id is not None:
+        stmt = stmt.where(DeviceAlert.alert_id == alert_id)
     if which == "open":
         stmt = stmt.where(DeviceAlert.resolved_at.is_(None))
     elif which == "resolved":
         stmt = stmt.where(DeviceAlert.resolved_at.is_not(None))
     rows = db.execute(stmt.order_by(DeviceAlert.opened_at.desc()).limit(limit))
     return [(a, d, r, p, e) for a, d, r, p, e in rows]
+
+
+def freshness(at: datetime | None, limit: timedelta, now: datetime) -> Freshness:
+    if at is None:
+        return "none"
+    return "stale" if now - as_utc(at) > limit else "fresh"
+
+
+def recent_heartbeats(db: Session, device_id: uuid.UUID, limit: int = 12) -> list[DeviceHeartbeat]:
+    """Newest first."""
+    return list(
+        db.scalars(
+            select(DeviceHeartbeat)
+            .where(DeviceHeartbeat.device_id == device_id)
+            .order_by(DeviceHeartbeat.received_at.desc())
+            .limit(limit)
+        )
+    )
+
+
+def last_upload(db: Session, device_id: uuid.UUID) -> MeterReading | None:
+    """The newest reading the server received from this device, whatever its status."""
+    return db.scalar(
+        select(MeterReading)
+        .where(MeterReading.device_id == device_id)
+        .order_by(MeterReading.received_at.desc())
+        .limit(1)
+    )
+
+
+def missing_values(latest: DeviceHeartbeat | None) -> list[str]:
+    """Telemetry fields the newest heartbeat did not include (all of them if there is none)."""
+    if latest is None:
+        return list(TELEMETRY_FIELDS)
+    return [field for field in TELEMETRY_FIELDS if getattr(latest, field) is None]

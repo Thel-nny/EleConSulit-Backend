@@ -290,3 +290,75 @@ def test_alerts_list_is_newest_first(client: TestClient, db: Session, world: Wor
     db.commit()
     assert [a["message"] for a in alerts(client)] == ["new", "old"]
     assert uuid.UUID(alerts(client)[0]["id"])
+
+
+# Alert details
+
+
+def detail(client: TestClient, alert_id: str, email: str = ADMIN):
+    return client.get(f"/v1/admin/alerts/{alert_id}", headers=auth_header(client, email))
+
+
+def test_detail_shows_telemetry_and_what_is_missing(client: TestClient, world: World, clock: Clock):
+    beat(client, battery_pct=90, board_temp_c="45.0", wifi_rssi=-60, firmware_version="1.2.0")
+    clock.advance(minutes=30)
+    beat(client, battery_pct=89, board_temp_c="75.0")  # hot, and no Wi-Fi value this time
+    [alert] = alerts(client)
+
+    res = detail(client, alert["id"])
+    assert res.status_code == 200, res.text
+    out = res.json()
+    assert out["alert_type"] == "THERMAL"
+    assert out["unit_name"] == "Room 1"
+    assert [h["battery_pct"] for h in out["heartbeats"]] == [89, 90]  # newest first
+    assert datetime.fromisoformat(out["heartbeats"][0]["received_at"]) == T0 + timedelta(minutes=30)
+    assert out["heartbeats"][0]["wifi_rssi"] is None
+    assert out["missing_values"] == ["wifi_rssi"]
+    assert out["telemetry_status"] == "fresh"
+    assert out["last_upload"] is None
+    assert out["upload_status"] == "none"
+    assert out["device"]["serial_number"] == "ESP-0001"
+    assert out["device"]["connection_state"] == "MISSING_UPLOADS"
+
+
+def test_detail_marks_old_data_as_stale(client: TestClient, db: Session, world: World, clock: Clock):
+    beat(client, battery_pct=80, board_temp_c="72.0", wifi_rssi=-70)
+    add_upload(db, world, T0)
+    [alert] = alerts(client)
+    clock.advance(hours=3)  # nothing received since
+
+    out = detail(client, alert["id"]).json()
+    assert out["telemetry_status"] == "stale"
+    assert out["upload_status"] == "stale"
+    assert out["missing_values"] == []
+    assert datetime.fromisoformat(out["last_upload"]["received_at"]) == T0
+    assert out["last_upload"]["status"] == "ACCEPTED"
+    assert out["device"]["connection_state"] == "OFFLINE"
+    # The old values are still shown as recorded, with their time; nothing is updated or guessed.
+    assert Decimal(out["heartbeats"][0]["board_temp_c"]) == Decimal("72.0")
+
+
+def test_detail_of_a_device_that_never_reported(client: TestClient, db: Session, world: World):
+    alert = device_health.open_alert(db, world.device, AlertType.TAMPER, AlertSeverity.CRITICAL, "x", T0)
+    db.commit()
+    out = detail(client, str(alert.alert_id)).json()
+    assert out["heartbeats"] == []
+    assert out["telemetry_status"] == "none"
+    assert out["missing_values"] == ["battery_pct", "board_temp_c", "wifi_rssi"]
+    assert out["device"]["battery_pct"] is None
+
+
+def test_detail_includes_resolved_alerts(client: TestClient, world: World, clock: Clock):
+    beat(client, board_temp_c="75.0")
+    clock.advance(minutes=30)
+    beat(client, board_temp_c="50.0")
+    [closed] = alerts(client, "resolved")
+    assert detail(client, closed["id"]).json()["resolved_at"] is not None
+
+
+def test_detail_unknown_and_admin_only(client: TestClient, db: Session, world: World):
+    assert detail(client, str(uuid.uuid4())).status_code == 404
+    alert = device_health.open_alert(db, world.device, AlertType.TAMPER, AlertSeverity.CRITICAL, "x", T0)
+    db.commit()
+    assert client.get(f"/v1/admin/alerts/{alert.alert_id}").status_code == 401
+    assert detail(client, str(alert.alert_id), "landlord@test.local").status_code == 403

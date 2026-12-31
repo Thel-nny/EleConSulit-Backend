@@ -158,3 +158,29 @@ class AlertOut(BaseModel):
     opened_at: datetime
     resolved_at: datetime | None
     resolved_by_email: str | None  # null when resolved by the system
+
+
+class HeartbeatOut(BaseModel):
+    received_at: datetime
+    reported_at: datetime | None
+    battery_pct: int | None
+    board_temp_c: Decimal | None
+    wifi_rssi: int | None
+    firmware_version: str | None
+
+
+class UploadReceipt(BaseModel):
+    reading_id: uuid.UUID
+    captured_at: datetime
+    received_at: datetime
+    status: str
+
+
+class AlertDetail(AlertOut):
+    device: AdminDeviceOut  # the device as it is now
+    heartbeats: list[HeartbeatOut]  # newest first, up to 12
+    last_upload: UploadReceipt | None  # null when the device never uploaded
+    # "stale" after 60 minutes, "none" when nothing was ever received.
+    telemetry_status: Literal["fresh", "stale", "none"]
+    upload_status: Literal["fresh", "stale", "none"]
+    missing_values: list[str]  # telemetry fields the newest heartbeat did not include

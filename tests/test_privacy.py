@@ -394,15 +394,23 @@ def test_approved_proof_issues_same_downloadable_acknowledgment(client, db, worl
     again = client.get(f"/v1/bills/{world.sent_bill.bill_id}/acknowledgment", headers=headers)
     assert first.status_code == 200
     assert first.content == again.content
-    assert first.headers["content-disposition"].endswith(".txt\"")
-    text = first.content.decode("utf-8")
-    assert f"Bill ID: {world.sent_bill.bill_id}" in text
-    assert "Amount: PHP 1250.00" in text
-    assert "Payment date: 2026-12-04" in text
-    assert "Payer: Test Tenant" in text
-    assert "Payee: Test Landlord" in text
-    assert f"Issued at (UTC): {START.isoformat().replace('+00:00', 'Z')}" in text
-    assert "non-BIR" in text
+    assert first.headers["content-type"] == "application/pdf"
+    assert first.headers["content-disposition"].endswith(".pdf\"")
+    assert first.content.startswith(b"%PDF-")
+    assert first.content.rstrip().endswith(b"%%EOF")
+    assert f"Bill ID:".encode() in first.content
+    assert b"Amount:" in first.content
+    assert b"Payment date:" in first.content
+    assert b"Payer:" in first.content
+    assert b"Payee:" in first.content
+    assert b"Issued at" in first.content
+    assert str(world.sent_bill.bill_id).encode() in first.content
+    assert b"1250.00" in first.content
+    assert b"2026-12-04" in first.content
+    assert b"Test Tenant" in first.content
+    assert b"Test Landlord" in first.content
+    assert b"2026-12-05T02:00:00Z" in first.content
+    assert b"non-BIR" in first.content
 
     repeated_approval = client.post(
         f"/v1/payment-proofs/{proof_id}/approve",

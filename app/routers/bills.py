@@ -370,9 +370,9 @@ def download_payment_acknowledgment(
         raise HTTPException(status.HTTP_404_NOT_FOUND, ACKNOWLEDGMENT_NOT_FOUND)
     return Response(
         content=payment_acknowledgments.render(acknowledgment),
-        media_type="text/plain; charset=utf-8",
+        media_type="application/pdf",
         headers={
-            "Content-Disposition": f'attachment; filename="payment-acknowledgment-{bill.bill_id}.txt"',
+            "Content-Disposition": f'attachment; filename="payment-acknowledgment-{bill.bill_id}.pdf"',
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
         },

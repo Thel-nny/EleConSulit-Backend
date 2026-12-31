@@ -184,3 +184,13 @@ class AlertDetail(AlertOut):
     telemetry_status: Literal["fresh", "stale", "none"]
     upload_status: Literal["fresh", "stale", "none"]
     missing_values: list[str]  # telemetry fields the newest heartbeat did not include
+
+
+class AdminUnitOut(BaseModel):
+    unit_id: uuid.UUID
+    unit_name: str
+    property_id: uuid.UUID
+    property_name: str
+    has_submeter: bool  # a device can only be paired with a unit that has one
+    device_id: uuid.UUID | None  # the device paired with it, if any
+    device_serial: str | None

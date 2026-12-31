@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.clock import as_utc
 from app.models import AuditLog, Device, MeterReading, Property, Room, Submeter, User
-from app.schemas.admin import AdminDeviceOut, DeviceIn
+from app.schemas.admin import AdminDeviceOut, AdminUnitOut, DeviceIn
 from app.services import device_health
 
 
@@ -67,6 +67,28 @@ def list_devices(db: Session, now: datetime, device_id: uuid.UUID | None = None)
             )
         )
     return out
+
+
+def list_units(db: Session) -> list[AdminUnitOut]:
+    rows = db.execute(
+        select(Room, Property, Submeter, Device)
+        .join(Property, Property.property_id == Room.property_id)
+        .outerjoin(Submeter, Submeter.room_id == Room.room_id)
+        .outerjoin(Device, Device.submeter_id == Submeter.submeter_id)
+        .order_by(Property.name, Room.name)
+    )
+    return [
+        AdminUnitOut(
+            unit_id=room.room_id,
+            unit_name=room.name,
+            property_id=prop.property_id,
+            property_name=prop.name,
+            has_submeter=submeter is not None,
+            device_id=device.device_id if device else None,
+            device_serial=device.serial_number if device else None,
+        )
+        for room, prop, submeter, device in rows
+    ]
 
 
 def device_out(db: Session, device_id: uuid.UUID, now: datetime) -> AdminDeviceOut:

@@ -19,6 +19,7 @@ from app.models import (
     UtilityRate,
 )
 from app.schemas.admin import (
+    AdminUnitOut,
     AdminDeviceOut,
     AdminReadingDetail,
     AdminReadingOut,
@@ -182,6 +183,12 @@ def list_audit_logs(
 @router.get("/devices", response_model=list[AdminDeviceOut])
 def list_devices(db: DbSession, now: Now) -> list[AdminDeviceOut]:
     return device_admin.list_devices(db, now)
+
+
+@router.get("/units", response_model=list[AdminUnitOut])
+def list_units(db: DbSession) -> list[AdminUnitOut]:
+    """Every unit with its submeter and paired device, for choosing where to pair a device."""
+    return device_admin.list_units(db)
 
 
 @router.post("/devices", response_model=DeviceCreatedOut, status_code=status.HTTP_201_CREATED)

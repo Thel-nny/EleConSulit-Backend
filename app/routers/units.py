@@ -418,7 +418,7 @@ def unit_readings(
     if (end - start).days >= MAX_DAYS:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Ask for at most {MAX_DAYS} days at a time")
     if visible_from is not None:
-        start = max(start, visible_from)
+        start = max(start, manila_today(visible_from))
 
     page = ReadingsPage(unit_id=room.room_id, from_date=start, to_date=end, readings=[])
     if room.submeter is None or start > end:
@@ -430,7 +430,7 @@ def unit_readings(
         MeterReading.captured_at < manila_day_start_of(end + timedelta(days=1)),
     )
     if user.role == Role.TENANT:
-        stmt = stmt.where(MeterReading.status == ReadingStatus.ACCEPTED)
+        stmt = stmt.where(MeterReading.status == ReadingStatus.ACCEPTED, MeterReading.captured_at >= visible_from)
     rows = db.scalars(stmt.order_by(MeterReading.captured_at.desc()).limit(MAX_READINGS))
     page.readings = [
         ReadingOut(

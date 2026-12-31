@@ -296,6 +296,74 @@ def test_room_without_submeter(client, db):
     assert body["forecast"]["status"] == "insufficient_data"
 
 
+def test_same_day_replacement_cannot_read_former_tenant_captures(client, world, db):
+    old = db.query(TenantAssignment).filter_by(room_id=world.room_a.room_id, end_date=None).order_by(
+        TenantAssignment.start_date).first()
+    old.revoked_at = NOW - timedelta(minutes=30)
+    old.end_date = TODAY
+    new = make_user(db, "new@test.local", Role.TENANT)
+    db.add(TenantAssignment(tenant_id=new.user_id, room_id=old.room_id, start_date=TODAY))
+    add_reading(db, world.submeter_a, "1234", NOW - timedelta(hours=1))
+    headers = auth_header(client, new.email)
+    url = f"/v1/units/{old.room_id}"
+    assert client.get(url + "/summary", headers=headers).json()["cumulative_kwh"] is None
+    assert not client.get(url + "/readings", headers=headers).json()["readings"]
+    add_reading(db, world.submeter_a, "1235", NOW)
+    assert len(client.get(url + "/readings", headers=headers).json()["readings"]) == 1
+    assert client.get(url + "/summary", headers=headers).json()["consumption_today_kwh"] is None
+
+
+def test_landlord_ocr_history_preserves_extraction_and_scopes_pages(client, db, world):
+    from app.models import AuditLog, User
+
+    meter = world.submeter_a
+    owner = auth_header(client, "landlord.a@test.local")
+    url = f"/v1/properties/{world.room_a.property_id}/rooms/{world.room_a.room_id}/history?kind=ocr"
+    old = MeterReading(submeter_id=meter.submeter_id, source=ReadingSource.FALLBACK_PHOTO,
+                       captured_at=MIDNIGHT_UTC - timedelta(minutes=1), status=ReadingStatus.FLAGGED,
+                       flag_reason="Unreadable")
+    new = MeterReading(submeter_id=meter.submeter_id, source=ReadingSource.DEVICE,
+                       captured_at=MIDNIGHT_UTC, status=ReadingStatus.ACCEPTED,
+                       reading_kwh=Decimal("1002.5"), ocr_confidence=Decimal("57.30"))
+    db.add_all([old, new, MeterReading(submeter_id=meter.submeter_id, source=ReadingSource.MANUAL,
+                                      captured_at=NOW, reading_kwh=Decimal("1100"))])
+    db.flush()
+    admin = db.query(User).filter_by(role=Role.ADMIN).one()
+    db.add(AuditLog(user_id=admin.user_id, entity_type="meter_reading", entity_id=new.reading_id,
+                    action="reading.corrected", old_value={"reading_kwh": "1007.500"}))
+    db.commit()
+    page = client.get(url + "&limit=1", headers=owner).json()
+    record, = page["records"]
+    assert record["extracted_kwh"] == "1007.500" and Decimal(record["corrected_kwh"]) == Decimal("1002.500")
+    assert record["confidence"] == "57.30" and record["source"] == "DEVICE"
+    second = client.get(url + "&cursor=" + page["next_cursor"], headers=owner).json()
+    assert second["next_cursor"] is None and second["records"][0]["flag_reason"] == "Unreadable"
+    assert second["records"][0]["extracted_kwh"] is None
+    assert client.get(url + "&through=2026-12-04", headers=owner).json() == second
+    assert client.get(url, headers=auth_header(client, "landlord.b@test.local")).status_code == 404
+    assert client.get(url, headers=auth_header(client, "tenant.a@test.local")).status_code == 403
+    assert client.get(url.replace(str(world.room_a.room_id), str(world.room_b.room_id)), headers=owner).status_code == 404
+
+
+def test_forecast_history_includes_old_periods_and_tied_timestamps(client, db, world):
+    owner = auth_header(client, "landlord.a@test.local")
+    url = f"/v1/properties/{world.room_a.property_id}/rooms/{world.room_a.room_id}/history?kind=forecasts&limit=1"
+    assert client.get(url, headers=owner).json()["records"] == []
+    for status in (ForecastStatus.READY, ForecastStatus.INSUFFICIENT_DATA):
+        db.add(Forecast(submeter_id=world.submeter_a.submeter_id, period_start=date(2025, 1, 1),
+                        period_end=date(2025, 1, 31), generated_at=NOW, status=status,
+                        projected_cost_low=500 if status == ForecastStatus.READY else None,
+                        projected_cost_high=700 if status == ForecastStatus.READY else None))
+    db.commit()
+    first = client.get(url, headers=owner).json()
+    second = client.get(url + "&cursor=" + first["next_cursor"], headers=owner).json()
+    records = first["records"] + second["records"]
+    assert {r["status"] for r in records} == {"READY", "INSUFFICIENT_DATA"}
+    ready = next(r for r in records if r["status"] == "READY")
+    assert ready["lower_php"] == "500.00" and ready["upper_php"] == "700.00"
+    assert second["next_cursor"] is None
+
+
 def test_unit_month_end_forecast(client, db, world, monkeypatch):
     world.room_a.property.latitude = Decimal("10.720200")
     world.room_a.property.longitude = Decimal("122.562100")

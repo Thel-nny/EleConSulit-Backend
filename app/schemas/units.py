@@ -78,6 +78,8 @@ class PropertyOut(BaseModel):
     name: str
     address: str
     room_count: int
+    utility_provider: str
+    cutoff_day: int | None
 
 
 class ReadingOut(BaseModel):
@@ -88,6 +90,34 @@ class ReadingOut(BaseModel):
     # (PENDING, FLAGGED, REJECTED) for review.
     status: str
     source: str
+
+
+class OcrRecord(BaseModel):
+    id: uuid.UUID
+    captured_at: datetime
+    source: str
+    status: str
+    extracted_kwh: Decimal | None
+    corrected_kwh: Decimal | None
+    confidence: Decimal | None
+    flag_reason: str | None
+
+
+class ForecastRecord(BaseModel):
+    id: uuid.UUID
+    generated_at: datetime
+    period_start: date
+    period_end: date
+    status: str
+    consumption_to_date_kwh: Decimal | None
+    projected_kwh: Decimal | None
+    lower_php: Decimal | None
+    upper_php: Decimal | None
+
+
+class MeterHistory(BaseModel):
+    records: list[OcrRecord | ForecastRecord]
+    next_cursor: uuid.UUID | None = None
 
 
 class ReadingsPage(BaseModel):

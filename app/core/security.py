@@ -29,12 +29,14 @@ def verify_password(password: str, password_hash: str | None) -> bool:
     return bcrypt.checkpw(data, (password_hash or _DUMMY_HASH).encode()) and password_hash is not None
 
 
-def create_access_token(user_id: uuid.UUID) -> str:
+def create_access_token(user_id: uuid.UUID, *, second_factor: bool = False) -> str:
+    """second_factor: the emailed admin code was checked (required for admin access)."""
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
         "iat": now,
         "exp": now + timedelta(minutes=settings.access_token_expire_minutes),
+        "mfa": second_factor,
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
@@ -43,6 +45,7 @@ def create_access_token(user_id: uuid.UUID) -> str:
 class TokenClaims:
     user_id: uuid.UUID
     issued_at: int  # "iat": Unix seconds, rounded down by PyJWT
+    second_factor: bool = False  # "mfa": made after the admin's emailed code was checked
 
 
 def decode_access_token(token: str) -> TokenClaims | None:
@@ -54,7 +57,11 @@ def decode_access_token(token: str) -> TokenClaims | None:
             algorithms=[settings.jwt_algorithm],
             options={"require": ["sub", "exp", "iat"]},
         )
-        return TokenClaims(user_id=uuid.UUID(payload["sub"]), issued_at=int(payload["iat"]))
+        return TokenClaims(
+            user_id=uuid.UUID(payload["sub"]),
+            issued_at=int(payload["iat"]),
+            second_factor=payload.get("mfa") is True,
+        )
     except (jwt.PyJWTError, ValueError, TypeError):
         return None
 

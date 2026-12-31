@@ -1,7 +1,9 @@
 """Shared test fixtures. Tests use in-memory SQLite, so no Postgres is needed."""
 
+import re
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,6 +11,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.core import email as mailer
 from app.core.security import hash_password
 from app.db import Base, get_db
 from app.main import app
@@ -74,6 +77,34 @@ def login(client: TestClient, email: str, password: str = PASSWORD):
     return client.post("/v1/auth/login", json={"email": email, "password": password})
 
 
-def auth_header(client: TestClient, email: str) -> dict[str, str]:
+def password_only_header(client: TestClient, email: str) -> dict[str, str]:
+    """Signed in with the password only: no admin second factor."""
     token = login(client, email).json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
+
+
+def admin_code(client: TestClient, headers: dict[str, str]) -> str:
+    """Asks for the admin sign-in code and returns it from the captured email."""
+    sent: list[str] = []
+    with patch.object(mailer, "send_email", lambda to, subject, body: sent.append(body)):
+        assert client.post("/v1/auth/admin/send-code", headers=headers).status_code == 204
+    return re.search(r"\b(\d{6})\b", sent[-1]).group(1)
+
+
+def auth_header(client: TestClient, email: str) -> dict[str, str]:
+    """Signed in as a user would be: administrators also enter their emailed code.
+
+    An admin's verified sign-in is kept for the rest of the test, like a browser
+    session, because a new code can only be sent once a minute.
+    """
+    signed_in: dict[str, dict[str, str]] = client.__dict__.setdefault("admin_sessions", {})
+    if email in signed_in:
+        return signed_in[email]
+    headers = password_only_header(client, email)
+    if client.get("/v1/me", headers=headers).json()["role"] != Role.ADMIN.value:
+        return headers
+    res = client.post(
+        "/v1/auth/admin/verify-code", json={"code": admin_code(client, headers)}, headers=headers
+    )
+    signed_in[email] = {"Authorization": f"Bearer {res.json()['access_token']}"}
+    return signed_in[email]

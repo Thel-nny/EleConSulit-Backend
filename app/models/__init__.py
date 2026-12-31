@@ -10,6 +10,7 @@ from app.models.billing import (
 )
 from app.models.device import Device
 from app.models.invite import (
+    AdminLoginCode,
     EmailVerification,
     JoinRequest,
     JoinRequestStatus,
@@ -35,6 +36,7 @@ __all__ = [
     "BillingPeriod",
     "BillingPeriodStatus",
     "Device",
+    "AdminLoginCode",
     "EmailVerification",
     "Forecast",
     "ForecastStatus",

@@ -1,0 +1,292 @@
+import hashlib
+import uuid
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.clock import get_now
+from app.main import app
+from app.models import (
+    AlertSeverity,
+    AlertType,
+    Device,
+    DeviceAlert,
+    DeviceHeartbeat,
+    MeterReading,
+    MeterType,
+    Property,
+    ReadingSource,
+    ReadingStatus,
+    Role,
+    Room,
+    Submeter,
+)
+from app.services import device_health
+from tests.conftest import auth_header, make_user
+
+ADMIN = "admin@test.local"
+KEY = "test-device-key-1"
+T0 = datetime(2026, 12, 20, 2, 0, tzinfo=timezone.utc)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = T0
+
+    def advance(self, **kwargs: float) -> None:
+        self.now += timedelta(**kwargs)
+
+
+@pytest.fixture
+def clock():
+    c = Clock()
+    app.dependency_overrides[get_now] = lambda: c.now
+    yield c
+    app.dependency_overrides.pop(get_now, None)
+
+
+@dataclass
+class World:
+    device: Device
+    room1: Room
+    room2: Room
+    prop: Property
+
+
+def add_submeter(room: Room) -> Submeter:
+    return Submeter(
+        room=room,
+        meter_type=MeterType.DIGITAL_WHEEL,
+        num_digits=5,
+        decimal_places=1,
+        max_load_kw=Decimal("3.00"),
+        initial_reading_kwh=Decimal("1000.000"),
+        initial_reading_date=date(2026, 12, 1),
+    )
+
+
+@pytest.fixture
+def world(db: Session, clock: Clock) -> World:
+    make_user(db, ADMIN, Role.ADMIN)
+    landlord = make_user(db, "landlord@test.local", Role.LANDLORD)
+    prop = Property(landlord_id=landlord.user_id, name="Demo House", address="Iloilo City")
+    room1, room2 = Room(property=prop, name="Room 1"), Room(property=prop, name="Room 2")
+    sub1, sub2 = add_submeter(room1), add_submeter(room2)
+    db.add_all([prop, room1, room2, sub1, sub2])
+    db.flush()
+    device = Device(
+        submeter_id=sub1.submeter_id,
+        serial_number="ESP-0001",
+        device_key_hash=hashlib.sha256(KEY.encode()).hexdigest(),
+    )
+    db.add(device)
+    db.commit()
+    return World(device, room1, room2, prop)
+
+
+def beat(client: TestClient, key: str | None = KEY, **body):
+    headers = {"X-Device-Key": key} if key is not None else {}
+    return client.post("/v1/device/heartbeat", headers=headers, json=body)
+
+
+def device_row(client: TestClient) -> dict:
+    return client.get("/v1/admin/devices", headers=auth_header(client, ADMIN)).json()[0]
+
+
+def alerts(client: TestClient, which: str = "open") -> list[dict]:
+    res = client.get(f"/v1/admin/alerts?status={which}", headers=auth_header(client, ADMIN))
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+# Telemetry
+
+
+def test_heartbeat_values_are_shown_with_their_time(client: TestClient, world: World, clock: Clock):
+    res = beat(client, battery_pct=87, board_temp_c="41.5", wifi_rssi=-67, firmware_version="1.2.0")
+    assert res.status_code == 204, res.text
+
+    row = device_row(client)
+    assert row["battery_pct"] == 87
+    assert Decimal(row["board_temp_c"]) == Decimal("41.5")
+    assert row["wifi_rssi"] == -67
+    assert row["firmware_version"] == "1.2.0"
+    assert datetime.fromisoformat(row["telemetry_at"]) == T0
+    assert datetime.fromisoformat(row["last_seen_at"]) == T0
+
+
+def test_values_not_reported_stay_empty(client: TestClient, world: World, clock: Clock):
+    beat(client, battery_pct=90, board_temp_c="40.0")
+    clock.advance(minutes=30)
+    beat(client, battery_pct=88)  # no temperature this time
+
+    row = device_row(client)
+    assert row["battery_pct"] == 88
+    assert row["board_temp_c"] is None  # not carried over from the older heartbeat
+    assert datetime.fromisoformat(row["telemetry_at"]) == T0 + timedelta(minutes=30)
+
+
+def test_device_that_never_reported_has_no_telemetry(client: TestClient, world: World):
+    row = device_row(client)
+    assert row["battery_pct"] is None
+    assert row["board_temp_c"] is None
+    assert row["telemetry_at"] is None
+    assert row["connection_state"] == "OFFLINE"
+
+
+@pytest.mark.parametrize("key", [None, "wrong-key"])
+def test_unknown_key_is_refused_and_nothing_is_saved(client: TestClient, db: Session, world: World, key):
+    assert beat(client, key, battery_pct=50).status_code == 401
+    assert db.scalar(select(func.count()).select_from(DeviceHeartbeat)) == 0
+
+
+def test_revoked_key_is_refused(client: TestClient, db: Session, world: World, clock: Clock):
+    world.device.key_revoked_at = T0
+    db.commit()
+    assert beat(client, battery_pct=50).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "body", [{"battery_pct": 101}, {"board_temp_c": "200"}, {"wifi_rssi": 5}, {"board_temp_c": "41.55"}]
+)
+def test_impossible_values_are_rejected(client: TestClient, world: World, body: dict):
+    assert beat(client, **body).status_code == 422
+
+
+# Missing uploads
+
+
+def add_upload(db: Session, world: World, at: datetime) -> None:
+    db.add(
+        MeterReading(
+            submeter_id=world.device.submeter_id,
+            device_id=world.device.device_id,
+            source=ReadingSource.DEVICE,
+            reading_kwh=Decimal("1200.000"),
+            status=ReadingStatus.ACCEPTED,
+            captured_at=at,
+            received_at=at,
+        )
+    )
+    db.commit()
+
+
+def test_connection_states(client: TestClient, db: Session, world: World, clock: Clock):
+    beat(client, battery_pct=80)
+    row = device_row(client)
+    assert row["connection_state"] == "MISSING_UPLOADS"  # heartbeat but no upload yet
+    assert row["last_upload_at"] is None
+
+    add_upload(db, world, T0)
+    assert device_row(client)["connection_state"] == "ONLINE"
+
+    clock.advance(minutes=90)
+    beat(client, battery_pct=79)  # still alive, but no upload for 90 minutes
+    row = device_row(client)
+    assert row["connection_state"] == "MISSING_UPLOADS"
+    assert datetime.fromisoformat(row["last_upload_at"]) == T0
+
+    clock.advance(minutes=61)  # and now no heartbeat either
+    assert device_row(client)["connection_state"] == "OFFLINE"
+
+
+def test_state_rules():
+    now = T0
+    assert device_health.connection_state(None, None, now) == "OFFLINE"
+    assert device_health.connection_state(now - timedelta(minutes=60), now, now) == "ONLINE"
+    assert device_health.connection_state(now - timedelta(minutes=61), now, now) == "OFFLINE"
+    assert device_health.connection_state(now, now - timedelta(minutes=61), now) == "MISSING_UPLOADS"
+
+
+# Alerts
+
+
+def test_hot_board_opens_one_thermal_alert_then_closes_it(client: TestClient, world: World, clock: Clock):
+    beat(client, board_temp_c="74.0")
+    [alert] = alerts(client)
+    assert alert["alert_type"] == "THERMAL"
+    assert alert["severity"] == "WARNING"
+    assert alert["device_serial"] == "ESP-0001"
+    assert alert["unit_name"] == "Room 1"
+    assert alert["property_name"] == "Demo House"
+    assert alert["details"] == {"board_temp_c": "74.0"}
+    assert device_row(client)["open_alerts"] == 1
+
+    clock.advance(minutes=30)
+    beat(client, board_temp_c="82.5")  # hotter: the same alert becomes critical
+    [alert] = alerts(client)
+    assert alert["severity"] == "CRITICAL"
+
+    clock.advance(minutes=30)
+    beat(client, board_temp_c="55.0")
+    assert alerts(client) == []
+    [closed] = alerts(client, "resolved")
+    assert datetime.fromisoformat(closed["resolved_at"]) == T0 + timedelta(minutes=60)
+    assert closed["resolved_by_email"] is None  # closed by the system
+
+    clock.advance(minutes=30)
+    beat(client, board_temp_c="71.0")
+    assert len(alerts(client)) == 1
+    assert len(alerts(client, "all")) == 2
+
+
+def test_alignment_and_tamper_alerts_keep_their_installation(
+    client: TestClient, db: Session, world: World, clock: Clock
+):
+    device = world.device
+    device_health.open_alert(db, device, AlertType.ALIGNMENT, AlertSeverity.WARNING, "Display not framed", T0)
+    device_health.open_alert(db, device, AlertType.TAMPER, AlertSeverity.CRITICAL, "Image changed", T0)
+    db.commit()
+
+    # Move the device to Room 2: the old alerts still point at Room 1.
+    sub2 = db.scalar(select(Submeter).where(Submeter.room_id == world.room2.room_id))
+    assert sub2 is not None
+    device.submeter_id = sub2.submeter_id
+    db.commit()
+
+    found = {a["alert_type"]: a for a in alerts(client)}
+    assert set(found) == {"ALIGNMENT", "TAMPER"}
+    assert found["TAMPER"]["severity"] == "CRITICAL"
+    for alert in found.values():
+        assert alert["device_id"] == str(device.device_id)
+        assert alert["unit_id"] == str(world.room1.room_id)
+        assert alert["property_id"] == str(world.prop.property_id)
+
+
+def test_only_one_open_alert_per_type(db: Session, world: World):
+    for message in ("first", "second"):
+        device_health.open_alert(db, world.device, AlertType.TAMPER, AlertSeverity.CRITICAL, message, T0)
+        db.commit()
+    rows = db.scalars(select(DeviceAlert)).all()
+    assert [a.message for a in rows] == ["second"]
+
+
+def test_unpaired_device_alert_has_no_installation(client: TestClient, db: Session, world: World):
+    world.device.submeter_id = None
+    db.commit()
+    device_health.open_alert(db, world.device, AlertType.TAMPER, AlertSeverity.CRITICAL, "x", T0)
+    db.commit()
+    [alert] = alerts(client)
+    assert alert["unit_id"] is None
+    assert alert["property_name"] is None
+
+
+def test_alerts_are_admin_only(client: TestClient, world: World):
+    assert client.get("/v1/admin/alerts").status_code == 401
+    headers = auth_header(client, "landlord@test.local")
+    assert client.get("/v1/admin/alerts", headers=headers).status_code == 403
+
+
+def test_alerts_list_is_newest_first(client: TestClient, db: Session, world: World):
+    device_health.open_alert(db, world.device, AlertType.TAMPER, AlertSeverity.CRITICAL, "old", T0)
+    device_health.open_alert(
+        db, world.device, AlertType.ALIGNMENT, AlertSeverity.WARNING, "new", T0 + timedelta(hours=1)
+    )
+    db.commit()
+    assert [a["message"] for a in alerts(client)] == ["new", "old"]
+    assert uuid.UUID(alerts(client)[0]["id"])

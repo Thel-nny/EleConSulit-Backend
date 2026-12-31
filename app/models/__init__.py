@@ -1,7 +1,7 @@
 # Import every model here so Alembic autogenerate can see it.
 from app.models.audit import AuditLog
 from app.models.billing import Bill, BillingPeriod, BillingPeriodStatus, BillStatus, PaymentProof
-from app.models.device import Device
+from app.models.device import AlertSeverity, AlertType, Device, DeviceAlert, DeviceHeartbeat
 from app.models.invite import (
     EmailVerification,
     JoinRequest,
@@ -21,12 +21,16 @@ from app.models.reading import (
 from app.models.user import Role, User
 
 __all__ = [
+    "AlertSeverity",
+    "AlertType",
     "AuditLog",
     "Bill",
     "BillStatus",
     "BillingPeriod",
     "BillingPeriodStatus",
     "Device",
+    "DeviceAlert",
+    "DeviceHeartbeat",
     "EmailVerification",
     "Forecast",
     "ForecastStatus",

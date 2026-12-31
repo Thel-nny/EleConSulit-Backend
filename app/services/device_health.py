@@ -1,0 +1,202 @@
+"""Device telemetry, connection state and alerts.
+
+Heartbeats come from the device itself (POST /v1/device/heartbeat). Thermal alerts open
+and close from the reported board temperature. Alignment and tamper alerts are opened
+by the image checks through open_alert().
+"""
+
+import hashlib
+import uuid
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any, Literal
+
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import (
+    AlertSeverity,
+    AlertType,
+    Device,
+    DeviceAlert,
+    DeviceHeartbeat,
+    Property,
+    Room,
+    Submeter,
+    User,
+)
+from app.schemas.devices import HeartbeatIn
+
+ConnectionState = Literal["ONLINE", "MISSING_UPLOADS", "OFFLINE"]
+
+# Same limits as the admin web: no heartbeat for an hour is offline, and two missed
+# 30-minute captures in a row count as missing uploads.
+HEARTBEAT_LIMIT = timedelta(minutes=60)
+UPLOAD_LIMIT = timedelta(minutes=60)
+
+# Board temperature that opens a thermal alert; it closes once a reading is below it again.
+THERMAL_LIMIT_C = Decimal("70.0")
+THERMAL_CRITICAL_C = Decimal("80.0")
+
+
+def connection_state(
+    last_seen_at: datetime | None, last_upload_at: datetime | None, now: datetime
+) -> ConnectionState:
+    if last_seen_at is None or now - last_seen_at > HEARTBEAT_LIMIT:
+        return "OFFLINE"
+    if last_upload_at is None or now - last_upload_at > UPLOAD_LIMIT:
+        return "MISSING_UPLOADS"
+    return "ONLINE"
+
+
+def authenticate_device(db: Session, device_key: str | None) -> Device:
+    """The device whose key this is. Unknown and revoked keys get 401."""
+    refused = HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Unknown or revoked device key")
+    if not device_key:
+        raise refused
+    key_hash = hashlib.sha256(device_key.encode()).hexdigest()
+    device = db.scalar(select(Device).where(Device.device_key_hash == key_hash))
+    if device is None or device.key_revoked_at is not None:
+        raise refused
+    return device
+
+
+def _installation(db: Session, device: Device) -> tuple[uuid.UUID | None, uuid.UUID | None]:
+    """The room and property the device is installed in right now."""
+    if device.submeter_id is None:
+        return None, None
+    row = db.execute(
+        select(Room.room_id, Room.property_id)
+        .join(Submeter, Submeter.room_id == Room.room_id)
+        .where(Submeter.submeter_id == device.submeter_id)
+    ).first()
+    return (row.room_id, row.property_id) if row else (None, None)
+
+
+def _open_alert_of(db: Session, device: Device, alert_type: AlertType) -> DeviceAlert | None:
+    return db.scalar(
+        select(DeviceAlert).where(
+            DeviceAlert.device_id == device.device_id,
+            DeviceAlert.alert_type == alert_type,
+            DeviceAlert.resolved_at.is_(None),
+        )
+    )
+
+
+def open_alert(
+    db: Session,
+    device: Device,
+    alert_type: AlertType,
+    severity: AlertSeverity,
+    message: str,
+    now: datetime,
+    details: dict[str, Any] | None = None,
+) -> DeviceAlert:
+    """Opens an alert, or updates the open one of the same type so there is never a duplicate."""
+    alert = _open_alert_of(db, device, alert_type)
+    if alert is not None:
+        alert.severity, alert.message, alert.details = severity, message, details
+        return alert
+    room_id, property_id = _installation(db, device)
+    alert = DeviceAlert(
+        device_id=device.device_id,
+        room_id=room_id,
+        property_id=property_id,
+        alert_type=alert_type,
+        severity=severity,
+        message=message,
+        details=details,
+        opened_at=now,
+    )
+    db.add(alert)
+    return alert
+
+
+def resolve_alert(db: Session, device: Device, alert_type: AlertType, now: datetime) -> None:
+    """Closes the open alert of this type, if any, as resolved by the system."""
+    alert = _open_alert_of(db, device, alert_type)
+    if alert is not None:
+        alert.resolved_at = now
+
+
+def record_heartbeat(db: Session, device: Device, body: HeartbeatIn, now: datetime) -> DeviceHeartbeat:
+    """Saves the telemetry exactly as sent and updates the device's last-seen time. Does not commit."""
+    heartbeat = DeviceHeartbeat(
+        device_id=device.device_id,
+        received_at=now,
+        reported_at=body.reported_at,
+        battery_pct=body.battery_pct,
+        board_temp_c=body.board_temp_c,
+        wifi_rssi=body.wifi_rssi,
+        firmware_version=body.firmware_version,
+    )
+    db.add(heartbeat)
+    device.last_seen_at = now
+    if body.firmware_version:
+        device.firmware_version = body.firmware_version
+
+    temp = None if body.board_temp_c is None else body.board_temp_c.quantize(Decimal("0.1"))
+    if temp is not None:
+        if temp >= THERMAL_LIMIT_C:
+            critical = temp >= THERMAL_CRITICAL_C
+            open_alert(
+                db,
+                device,
+                AlertType.THERMAL,
+                AlertSeverity.CRITICAL if critical else AlertSeverity.WARNING,
+                f"Board temperature is {temp} °C",
+                now,
+                {"board_temp_c": str(temp)},
+            )
+        else:
+            resolve_alert(db, device, AlertType.THERMAL, now)
+    db.flush()
+    return heartbeat
+
+
+def latest_heartbeats(db: Session, device_ids: list[uuid.UUID]) -> dict[uuid.UUID, DeviceHeartbeat]:
+    """Each device's newest heartbeat."""
+    if not device_ids:
+        return {}
+    rows = db.scalars(
+        select(DeviceHeartbeat)
+        .where(DeviceHeartbeat.device_id.in_(device_ids))
+        .order_by(DeviceHeartbeat.device_id, DeviceHeartbeat.received_at.desc())
+    )
+    latest: dict[uuid.UUID, DeviceHeartbeat] = {}
+    for hb in rows:
+        latest.setdefault(hb.device_id, hb)
+    return latest
+
+
+def open_alert_counts(db: Session, device_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
+    counts: dict[uuid.UUID, int] = {}
+    if not device_ids:
+        return counts
+    for device_id in db.scalars(
+        select(DeviceAlert.device_id).where(
+            DeviceAlert.device_id.in_(device_ids), DeviceAlert.resolved_at.is_(None)
+        )
+    ):
+        counts[device_id] = counts.get(device_id, 0) + 1
+    return counts
+
+
+def list_alerts(
+    db: Session, which: Literal["open", "resolved", "all"], limit: int
+) -> list[tuple[DeviceAlert, Device, Room | None, Property | None, str | None]]:
+    """Alerts with their device and the room and property they were raised for, newest first."""
+    stmt = (
+        select(DeviceAlert, Device, Room, Property, User.email)
+        .join(Device, Device.device_id == DeviceAlert.device_id)
+        .outerjoin(Room, Room.room_id == DeviceAlert.room_id)
+        .outerjoin(Property, Property.property_id == DeviceAlert.property_id)
+        .outerjoin(User, User.user_id == DeviceAlert.resolved_by)
+    )
+    if which == "open":
+        stmt = stmt.where(DeviceAlert.resolved_at.is_(None))
+    elif which == "resolved":
+        stmt = stmt.where(DeviceAlert.resolved_at.is_not(None))
+    rows = db.execute(stmt.order_by(DeviceAlert.opened_at.desc()).limit(limit))
+    return [(a, d, r, p, e) for a, d, r, p, e in rows]

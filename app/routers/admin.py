@@ -1,17 +1,18 @@
 import uuid
 from datetime import datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 
-from app.core.clock import Now
+from app.core.clock import Now, as_utc
 from app.core.deps import DbSession, require_role
 from app.models import AuditLog, ReadingStatus, Role, User, UtilityRate
 from app.schemas.admin import (
     AdminDeviceOut,
     AdminReadingDetail,
     AdminReadingOut,
+    AlertOut,
     AuditLogOut,
     BindIn,
     DeviceCreatedOut,
@@ -22,7 +23,7 @@ from app.schemas.admin import (
     ReviewIn,
     ReviewOut,
 )
-from app.services import device_admin, reading_review
+from app.services import device_admin, device_health, reading_review
 
 AdminUser = Annotated[User, Depends(require_role(Role.ADMIN))]
 
@@ -166,32 +167,34 @@ def list_audit_logs(
 
 
 @router.get("/devices", response_model=list[AdminDeviceOut])
-def list_devices(db: DbSession) -> list[AdminDeviceOut]:
-    return device_admin.list_devices(db)
+def list_devices(db: DbSession, now: Now) -> list[AdminDeviceOut]:
+    return device_admin.list_devices(db, now)
 
 
 @router.post("/devices", response_model=DeviceCreatedOut, status_code=status.HTTP_201_CREATED)
-def register_device(body: DeviceIn, admin: AdminUser, db: DbSession) -> DeviceCreatedOut:
+def register_device(body: DeviceIn, admin: AdminUser, db: DbSession, now: Now) -> DeviceCreatedOut:
     device, key = device_admin.register_device(db, admin, body)
     db.commit()
-    out = device_admin.device_out(db, device.device_id)
+    out = device_admin.device_out(db, device.device_id, now)
     return DeviceCreatedOut(**out.model_dump(), device_key=key)
 
 
 @router.post("/devices/{device_id}/bind", response_model=AdminDeviceOut)
-def bind_device(device_id: uuid.UUID, body: BindIn, admin: AdminUser, db: DbSession) -> AdminDeviceOut:
+def bind_device(
+    device_id: uuid.UUID, body: BindIn, admin: AdminUser, db: DbSession, now: Now
+) -> AdminDeviceOut:
     device_admin.bind_device(db, admin, device_id, body.unit_id)
     db.commit()
-    return device_admin.device_out(db, device_id)
+    return device_admin.device_out(db, device_id, now)
 
 
 @router.post("/devices/{device_id}/unbind", response_model=AdminDeviceOut)
 def unbind_device(
-    device_id: uuid.UUID, body: DeviceReasonIn, admin: AdminUser, db: DbSession
+    device_id: uuid.UUID, body: DeviceReasonIn, admin: AdminUser, db: DbSession, now: Now
 ) -> AdminDeviceOut:
     device_admin.unbind_device(db, admin, device_id, body.reason)
     db.commit()
-    return device_admin.device_out(db, device_id)
+    return device_admin.device_out(db, device_id, now)
 
 
 @router.post("/devices/{device_id}/revoke", response_model=AdminDeviceOut)
@@ -200,4 +203,35 @@ def revoke_device_key(
 ) -> AdminDeviceOut:
     device_admin.revoke_device_key(db, admin, device_id, body.reason, now)
     db.commit()
-    return device_admin.device_out(db, device_id)
+    return device_admin.device_out(db, device_id, now)
+
+
+# Alerts
+
+
+@router.get("/alerts", response_model=list[AlertOut])
+def list_alerts(
+    db: DbSession,
+    which: Annotated[Literal["open", "resolved", "all"], Query(alias="status")] = "open",
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> list[AlertOut]:
+    """Newest first, with the device and the room and property it was installed in."""
+    return [
+        AlertOut(
+            id=alert.alert_id,
+            alert_type=alert.alert_type.value,
+            severity=alert.severity.value,
+            message=alert.message,
+            details=alert.details,
+            device_id=device.device_id,
+            device_serial=device.serial_number,
+            unit_id=room.room_id if room else None,
+            unit_name=room.name if room else None,
+            property_id=prop.property_id if prop else None,
+            property_name=prop.name if prop else None,
+            opened_at=as_utc(alert.opened_at),
+            resolved_at=as_utc(alert.resolved_at) if alert.resolved_at else None,
+            resolved_by_email=email,
+        )
+        for alert, device, room, prop, email in device_health.list_alerts(db, which, limit)
+    ]

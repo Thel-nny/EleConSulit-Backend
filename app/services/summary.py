@@ -76,9 +76,12 @@ def manila_day_start_of(day: date) -> datetime:
     return datetime.combine(day, datetime.min.time(), MANILA).astimezone(timezone.utc)
 
 
-def build_summary(db: Session, room: Room, now: datetime, since: date | None = None) -> UnitSummary:
+def build_summary(db: Session, room: Room, now: datetime, since: datetime | None = None) -> UnitSummary:
     submeter = room.submeter
-    since_at = manila_day_start_of(since) if since is not None else None
+    since_at = since
+    since = manila_today(since_at) if since_at else None
+    partial_day = since_at is not None and since_at > manila_day_start_of(since)
+    forecast_start = since + timedelta(days=1) if partial_day else since
     if submeter is None:  # room registered but no submeter set up yet
         return UnitSummary(
             unit_id=room.room_id,
@@ -111,7 +114,7 @@ def build_summary(db: Session, room: Room, now: datetime, since: date | None = N
             reading_at=None,
             reading_status="none",
             has_pending_review=has_pending_review,
-            forecast=_forecast(db, submeter, now, since),
+            forecast=_forecast(db, submeter, now, forecast_start),
         )
 
     reading_at = as_utc(latest.captured_at)
@@ -139,5 +142,5 @@ def build_summary(db: Session, room: Room, now: datetime, since: date | None = N
         reading_at=reading_at,
         reading_status=reading_status,
         has_pending_review=has_pending_review,
-        forecast=_forecast(db, submeter, now, since),
+        forecast=_forecast(db, submeter, now, forecast_start),
     )

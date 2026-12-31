@@ -398,18 +398,18 @@ def test_approved_proof_issues_same_downloadable_acknowledgment(client, db, worl
     assert first.headers["content-disposition"].endswith(".pdf\"")
     assert first.content.startswith(b"%PDF-")
     assert first.content.rstrip().endswith(b"%%EOF")
-    assert f"Bill ID:".encode() in first.content
-    assert b"Amount:" in first.content
-    assert b"Payment date:" in first.content
-    assert b"Payer:" in first.content
-    assert b"Payee:" in first.content
-    assert b"Issued at" in first.content
+    assert b"BILL ID" in first.content
+    assert b"AMOUNT RECEIVED" in first.content
+    assert b"PAYMENT DATE" in first.content
+    assert b"PAYER" in first.content
+    assert b"PAYEE" in first.content
+    assert b"ISSUED AT" in first.content
     assert str(world.sent_bill.bill_id).encode() in first.content
-    assert b"1250.00" in first.content
+    assert b"1,250.00" in first.content
     assert b"2026-12-04" in first.content
     assert b"Test Tenant" in first.content
     assert b"Test Landlord" in first.content
-    assert b"2026-12-05T02:00:00Z" in first.content
+    assert b"December 5, 2026 at 10:00 AM PHT" in first.content
     assert b"non-BIR" in first.content
 
     repeated_approval = client.post(

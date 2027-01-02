@@ -219,12 +219,12 @@ def unbind_device(
 
 @router.post("/devices/{device_id}/rekey", response_model=DeviceCreatedOut)
 def reissue_device_key(
-    device_id: uuid.UUID, body: DeviceReasonIn, admin: AdminUser, db: DbSession
+    device_id: uuid.UUID, body: DeviceReasonIn, admin: AdminUser, db: DbSession, now: Now
 ) -> DeviceCreatedOut:
     """New key for a revoked or suspect device; pair it again afterwards if it was revoked."""
     _, key = device_admin.reissue_device_key(db, admin, device_id, body.reason)
     db.commit()
-    out = device_admin.device_out(db, device_id)
+    out = device_admin.device_out(db, device_id, now)
     return DeviceCreatedOut(**out.model_dump(), device_key=key)
 
 

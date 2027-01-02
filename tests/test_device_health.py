@@ -151,6 +151,15 @@ def test_revoked_key_is_refused(client: TestClient, db: Session, world: World, c
     assert beat(client, battery_pct=50).status_code == 401
 
 
+def test_new_key_works_and_old_key_stops(client: TestClient, db: Session, world: World, clock: Clock):
+    url = f"/v1/admin/devices/{world.device.device_id}"
+    admin = auth_header(client, ADMIN)
+    client.post(f"{url}/revoke", headers=admin, json={"reason": "Key leaked"})
+    new_key = client.post(f"{url}/rekey", headers=admin, json={"reason": "Reflashed"}).json()["device_key"]
+    assert beat(client, key=KEY, battery_pct=50).status_code == 401
+    assert beat(client, key=new_key, battery_pct=50).status_code == 204
+
+
 @pytest.mark.parametrize(
     "body", [{"battery_pct": 101}, {"board_temp_c": "200"}, {"wifi_rssi": 5}, {"board_temp_c": "41.55"}]
 )

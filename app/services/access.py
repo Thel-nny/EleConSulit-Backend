@@ -19,18 +19,20 @@ discover which ids exist in other people's properties.
 """
 
 import uuid
-from datetime import date
+from datetime import date, datetime
 
 from fastapi import HTTPException, status
-from sqlalchemy import ColumnElement, false, or_, select, true
+from sqlalchemy import ColumnElement, false, func, or_, select, true
 from sqlalchemy.orm import Session
 
+from app.core.clock import as_utc
+from app.services.summary import manila_day_start_of
 from app.models import Bill, BillStatus, Property, Role, Room, TenantAssignment, User
 
 
 def _active(today: date) -> ColumnElement[bool]:
     """TenantAssignment rows active on `today`."""
-    return (TenantAssignment.start_date <= today) & or_(
+    return TenantAssignment.revoked_at.is_(None) & (TenantAssignment.start_date <= today) & or_(
         TenantAssignment.end_date.is_(None), TenantAssignment.end_date >= today
     )
 
@@ -62,8 +64,8 @@ def get_room_for_user(db: Session, user: User, room_id: uuid.UUID, today: date) 
     return room
 
 
-def readings_visible_from(db: Session, user: User, room: Room, today: date) -> date | None:
-    """First day (Manila) of readings this user may see in `room`; None = all history.
+def readings_visible_from(db: Session, user: User, room: Room, today: date) -> datetime | None:
+    """First instant of readings this user may see in `room`; None = all history.
 
     Call only with a room from get_room_for_user. A tenant sees readings from the start
     of their active tenancy, never the previous occupant's.
@@ -82,7 +84,11 @@ def readings_visible_from(db: Session, user: User, room: Room, today: date) -> d
     )
     if start is None:  # get_room_for_user already refused this; never widen access
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unit not found")
-    return start
+    # During a same-day handoff the previous tenant's morning captures stay private.
+    previous_end = db.scalar(select(func.max(TenantAssignment.revoked_at)).where(
+        TenantAssignment.room_id == room.room_id, TenantAssignment.end_date == start,
+    ))
+    return as_utc(previous_end) if previous_end else manila_day_start_of(start)
 
 
 def bill_access_filter(user: User, today: date) -> ColumnElement[bool]:
@@ -91,7 +97,7 @@ def bill_access_filter(user: User, today: date) -> ColumnElement[bool]:
         mine = select(TenantAssignment.assignment_id).where(
             TenantAssignment.tenant_id == user.user_id, _active(today)
         )
-        return Bill.assignment_id.in_(mine) & (Bill.status != BillStatus.DRAFT)
+        return Bill.assignment_id.in_(mine) & Bill.status.not_in((BillStatus.DRAFT, BillStatus.PENDING_READING, BillStatus.SUPERSEDED))
     if user.role == Role.LANDLORD:
         owned = (
             select(TenantAssignment.assignment_id)

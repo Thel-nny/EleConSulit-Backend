@@ -1,6 +1,13 @@
 # Import every model here so Alembic autogenerate can see it.
 from app.models.audit import AuditLog
-from app.models.billing import Bill, BillingPeriod, BillingPeriodStatus, BillStatus, PaymentProof
+from app.models.billing import (
+    Bill,
+    BillingPeriod,
+    BillingPeriodStatus,
+    BillOverhead,
+    BillStatus,
+    PaymentProof,
+)
 from app.models.device import AlertSeverity, AlertType, Device, DeviceAlert, DeviceHeartbeat
 from app.models.invite import (
     EmailVerification,
@@ -25,6 +32,7 @@ __all__ = [
     "AlertType",
     "AuditLog",
     "Bill",
+    "BillOverhead",
     "BillStatus",
     "BillingPeriod",
     "BillingPeriodStatus",

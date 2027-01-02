@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 uploads/
+ocr-dataset/
+runs/
 .pio/
 firmware/src/secrets.h
 .venv/

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db import get_db
 from app.routers import admin, auth, bills, devices, invites, ocr, properties, subscriptions, units
+from app.services import device_health
 from app.services.landlord_billing import overdue
 
 logger = logging.getLogger("uvicorn.error")
@@ -18,11 +19,11 @@ async def lifespan(_app: FastAPI):
     # Warn at startup if sign-up and password-reset codes can't reach users.
     for problem in settings.delivery_problems():
         logger.warning("Code delivery: %s", problem)
-    if settings.billing_overdue_offset_days is None:
-        yield
-        return
     scheduler = AsyncIOScheduler(timezone="Asia/Manila")
-    scheduler.add_job(overdue.daily_transition, "cron", hour=0, minute=0)
+    if settings.billing_overdue_offset_days is not None:
+        scheduler.add_job(overdue.daily_transition, "cron", hour=0, minute=0)
+    # Opens and closes OFFLINE and MISSING_UPLOADS alerts.
+    scheduler.add_job(device_health.connection_check_job, "interval", minutes=15)
     scheduler.start()
     try:
         yield

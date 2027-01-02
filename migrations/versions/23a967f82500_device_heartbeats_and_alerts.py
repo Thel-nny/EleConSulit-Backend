@@ -1,7 +1,7 @@
 """device heartbeats and alerts: camera telemetry and device problems
 
 Revision ID: 23a967f82500
-Revises: e7b3d2f4a8c1
+Revises: e3d719fc041a
 Create Date: 2026-12-31 10:49:15.969500
 
 """
@@ -13,7 +13,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = '23a967f82500'
-down_revision: Union[str, Sequence[str], None] = 'e7b3d2f4a8c1'
+down_revision: Union[str, Sequence[str], None] = 'e3d719fc041a'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

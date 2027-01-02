@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.clock import as_utc
-from app.models import AuditLog, Device, MeterReading, Property, Room, Submeter, User
+from app.models import AuditLog, Device, DeviceAlert, MeterReading, Property, Room, Submeter, User
 from app.schemas.admin import AdminDeviceOut, AdminUnitOut, DeviceIn
 from app.services import device_health
 
@@ -231,6 +231,31 @@ def revoke_device_key(db: Session, admin: User, device_id: uuid.UUID, reason: st
     old = {"key_revoked": False, "pairing": _pairing(db, device.submeter_id)}
     device.key_revoked_at = now
     device.submeter_id = None
+    # A revoked device can't report recovery, so its alerts are closed here.
+    device_health.resolve_all_alerts(db, device, now, admin.user_id)
     _audit(db, admin, "device.key_revoked", device, old, {"key_revoked": True, "pairing": None}, reason)
     db.flush()
     return device
+
+
+def resolve_alert(db: Session, admin: User, alert_id: uuid.UUID, reason: str, now: datetime) -> DeviceAlert:
+    """Closes an alert by hand, e.g. after the device was fixed on site."""
+    alert = db.scalar(select(DeviceAlert).where(DeviceAlert.alert_id == alert_id).with_for_update())
+    if alert is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Alert not found")
+    if alert.resolved_at is not None:
+        raise _conflict("This alert is already resolved")
+    alert.resolved_at, alert.resolved_by = now, admin.user_id
+    db.add(
+        AuditLog(
+            user_id=admin.user_id,
+            action="device_alert.resolved",
+            entity_type="device_alert",
+            entity_id=alert.alert_id,
+            old_value={"resolved": False},
+            new_value={"resolved": True, "alert_type": alert.alert_type.value},
+            reason=reason,
+        )
+    )
+    db.flush()
+    return alert

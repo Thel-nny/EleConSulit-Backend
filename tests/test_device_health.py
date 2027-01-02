@@ -13,6 +13,7 @@ from app.core.clock import get_now
 from app.main import app
 from app.models import (
     AlertSeverity,
+    AuditLog,
     AlertType,
     Device,
     DeviceAlert,
@@ -208,7 +209,12 @@ def test_state_rules():
     now = T0
     assert device_health.connection_state(None, None, now) == "OFFLINE"
     assert device_health.connection_state(now - timedelta(minutes=60), now, now) == "ONLINE"
-    assert device_health.connection_state(now - timedelta(minutes=61), now, now) == "OFFLINE"
+    old = now - timedelta(minutes=61)
+    assert device_health.connection_state(old, old, now) == "OFFLINE"
+    assert device_health.connection_state(old, None, now) == "OFFLINE"
+    # A recent upload counts as contact even without a heartbeat.
+    assert device_health.connection_state(None, now, now) == "ONLINE"
+    assert device_health.connection_state(old, now, now) == "ONLINE"
     assert device_health.connection_state(now, now - timedelta(minutes=61), now) == "MISSING_UPLOADS"
 
 
@@ -371,3 +377,130 @@ def test_detail_unknown_and_admin_only(client: TestClient, db: Session, world: W
     db.commit()
     assert client.get(f"/v1/admin/alerts/{alert.alert_id}").status_code == 401
     assert detail(client, str(alert.alert_id), "landlord@test.local").status_code == 403
+
+
+# Review fixes
+
+
+def test_single_migration_head():
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    assert len(ScriptDirectory.from_config(Config("alembic.ini")).get_heads()) == 1
+
+
+def test_upload_only_device_is_online(client: TestClient, db: Session, world: World, clock: Clock):
+    add_upload(db, world, T0)
+    assert device_row(client)["connection_state"] == "ONLINE"
+
+
+def test_time_without_timezone_is_refused(client: TestClient, world: World):
+    assert beat(client, reported_at="2026-12-20T02:00:00").status_code == 422
+    assert beat(client, reported_at="2026-12-20T02:00:00+08:00").status_code == 204
+
+
+@pytest.mark.parametrize("key", [None, "wrong-key"])
+def test_key_is_checked_before_the_body(client: TestClient, world: World, key):
+    assert beat(client, key, battery_pct=500).status_code == 401
+    res = client.post("/v1/device/heartbeat", headers={"X-Device-Key": "x"} if key else {}, content=b"not json")
+    assert res.status_code == 401
+
+
+def test_bad_body_with_a_valid_key_is_422(client: TestClient, world: World):
+    res = client.post("/v1/device/heartbeat", headers={"X-Device-Key": KEY}, content=b"not json")
+    assert res.status_code == 422
+
+
+def test_latest_heartbeat_is_the_newest_row(client: TestClient, db: Session, world: World, clock: Clock):
+    for pct in (90, 85, 80):
+        beat(client, battery_pct=pct)
+        clock.advance(minutes=5)
+    latest = device_health.latest_heartbeats(db, [world.device.device_id])
+    assert latest[world.device.device_id].battery_pct == 80
+    assert device_health.latest_heartbeats(db, []) == {}
+
+
+def revoke(client: TestClient, world: World):
+    return client.post(
+        f"/v1/admin/devices/{world.device.device_id}/revoke",
+        headers=auth_header(client, ADMIN),
+        json={"reason": "Key leaked"},
+    )
+
+
+def test_revoking_closes_the_devices_alerts(client: TestClient, world: World, clock: Clock):
+    beat(client, board_temp_c="75.0")
+    assert len(alerts(client)) == 1
+    assert revoke(client, world).status_code == 200
+    assert alerts(client) == []
+    [closed] = alerts(client, "resolved")
+    assert closed["resolved_by_email"] == ADMIN
+
+
+def resolve(client: TestClient, alert_id: str, email: str = ADMIN, **body):
+    return client.post(f"/v1/admin/alerts/{alert_id}/resolve", headers=auth_header(client, email), json=body)
+
+
+def test_admin_can_resolve_an_alert(client: TestClient, db: Session, world: World, clock: Clock):
+    beat(client, board_temp_c="75.0")
+    [alert] = alerts(client)
+    assert resolve(client, alert["id"], reason="   ").status_code == 422
+    res = resolve(client, alert["id"], reason="Fan replaced")
+    assert res.status_code == 200, res.text
+    assert res.json()["resolved_by_email"] == ADMIN
+    assert alerts(client) == []
+    assert resolve(client, alert["id"], reason="again").status_code == 409
+    assert resolve(client, str(uuid.uuid4()), reason="x").status_code == 404
+    log = db.scalar(select(AuditLog).where(AuditLog.action == "device_alert.resolved"))
+    assert log is not None and log.reason == "Fan replaced"
+
+
+def test_resolving_is_admin_only(client: TestClient, world: World, clock: Clock):
+    beat(client, board_temp_c="75.0")
+    [alert] = alerts(client)
+    assert client.post(f"/v1/admin/alerts/{alert['id']}/resolve", json={"reason": "x"}).status_code == 401
+    assert resolve(client, alert["id"], "landlord@test.local", reason="x").status_code == 403
+
+
+def open_types(db: Session) -> list[str]:
+    rows = db.scalars(select(DeviceAlert).where(DeviceAlert.resolved_at.is_(None))).all()
+    return sorted(a.alert_type.value for a in rows)
+
+
+def test_connection_check_opens_and_closes_alerts(client: TestClient, db: Session, world: World, clock: Clock):
+    device_health.check_connections(db, T0)
+    assert open_types(db) == []  # never made contact: nothing is guessed
+
+    beat(client, battery_pct=80)  # heartbeat, no uploads
+    clock.advance(minutes=61)
+    beat(client, battery_pct=79)
+    device_health.check_connections(db, clock.now)
+    device_health.check_connections(db, clock.now)  # running twice makes no duplicate
+    assert open_types(db) == ["MISSING_UPLOADS"]
+
+    clock.advance(minutes=61)  # now silent altogether
+    device_health.check_connections(db, clock.now)
+    assert open_types(db) == ["OFFLINE"]
+    [offline] = alerts(client)
+    assert offline["unit_name"] == "Room 1" and offline["property_name"] == "Demo House"
+
+    add_upload(db, world, clock.now)  # back
+    device_health.check_connections(db, clock.now)
+    assert open_types(db) == []
+
+
+def test_heartbeat_closes_offline_alert(client: TestClient, db: Session, world: World, clock: Clock):
+    add_upload(db, world, T0)
+    device_health.check_connections(db, T0 + timedelta(minutes=61))
+    assert open_types(db) == ["OFFLINE"]
+    clock.advance(minutes=62)
+    beat(client, battery_pct=80)
+    assert "OFFLINE" not in open_types(db)
+
+
+def test_unpaired_and_revoked_devices_are_not_watched(db: Session, world: World):
+    add_upload(db, world, T0)
+    world.device.submeter_id = None
+    db.commit()
+    device_health.check_connections(db, T0 + timedelta(hours=5))
+    assert open_types(db) == []

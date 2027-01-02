@@ -271,6 +271,14 @@ def list_alerts(
     return [_alert_out(*row) for row in device_health.list_alerts(db, which, limit)]
 
 
+@router.post("/alerts/{alert_id}/resolve", response_model=AlertOut)
+def resolve_alert(alert_id: uuid.UUID, body: DeviceReasonIn, admin: AdminUser, db: DbSession, now: Now) -> AlertOut:
+    """Closes an alert by hand, with a reason. 409 if it's already resolved."""
+    device_admin.resolve_alert(db, admin, alert_id, body.reason, now)
+    db.commit()
+    return _alert_out(*device_health.list_alerts(db, "all", 1, alert_id)[0])
+
+
 @router.get("/alerts/{alert_id}", response_model=AlertDetail)
 def get_alert(alert_id: uuid.UUID, db: DbSession, now: Now) -> AlertDetail:
     """One alert with the device's recorded telemetry, last upload and what is missing or stale."""

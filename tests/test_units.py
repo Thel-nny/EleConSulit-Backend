@@ -1,5 +1,6 @@
 """Criterion 4 (access control) and criterion 6 (summary contract)."""
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -22,6 +23,7 @@ from app.models import (
     Room,
     Submeter,
     TenantAssignment,
+    User,
 )
 from tests.conftest import auth_header, make_user
 
@@ -511,6 +513,39 @@ def test_unit_month_end_forecast(client, db, world, monkeypatch):
         "daily_average_baseline_total_kwh": "15.000",
         "weather_fallback_days": 11,
     }
+
+
+def test_concurrent_forecasts_share_one_model_run(db, world, monkeypatch):
+    from app.routers.units import unit_forecast
+
+    world.room_a.property.latitude = Decimal("10.720200")
+    world.room_a.property.longitude = Decimal("122.562100")
+    add_reading(db, world.submeter_a, "1100", datetime(2026, 12, 2, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1102", datetime(2026, 12, 3, 2, tzinfo=timezone.utc))
+    tenant = db.query(User).filter_by(email="tenant.a@test.local").one()
+    forecast_calls = 0
+
+    async def fake_forecast(**_kwargs):
+        nonlocal forecast_calls
+        forecast_calls += 1
+        await asyncio.sleep(0.01)
+        return {
+            "forecast": {"total_mean": 10, "total_lower": 9, "total_upper": 11},
+            "baseline_forecast": {"total_mean": 8},
+            "weather_fallback_days": 0,
+        }
+
+    monkeypatch.setattr("app.routers.units.forecast_unit_consumption", fake_forecast)
+
+    async def concurrent_requests():
+        return await asyncio.gather(
+            unit_forecast(world.room_a.room_id, tenant, db, NOW),
+            unit_forecast(world.room_a.room_id, tenant, db, NOW),
+        )
+
+    first, second = asyncio.run(concurrent_requests())
+    assert first == second
+    assert forecast_calls == 1
 
 
 def test_unit_forecast_evaluation_reports_both_methods_for_admin(client, db, world, monkeypatch):

@@ -1,7 +1,12 @@
+import asyncio
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from threading import Lock
 from typing import Annotated
+from weakref import WeakValueDictionary
 
 import httpx
 import pandas as pd
@@ -47,6 +52,12 @@ DEFAULT_DAYS = 30
 MAX_DAYS = 366
 MAX_READINGS = 5000
 FORECAST_HISTORY_DAYS = 365
+
+# Locks coalesce requests within a process; weak values allow idle keys to be reclaimed.
+_FORECAST_LOCKS: WeakValueDictionary[
+    tuple[uuid.UUID, date, date], asyncio.Lock
+] = WeakValueDictionary()
+_FORECAST_LOCKS_GUARD = Lock()
 
 
 def _month_end(day: date) -> date:
@@ -268,6 +279,149 @@ def _cached_forecast(
     )
 
 
+@asynccontextmanager
+async def _forecast_lock(
+    submeter_id: uuid.UUID, period_start: date, period_end: date
+) -> AsyncIterator[None]:
+    key = (submeter_id, period_start, period_end)
+    with _FORECAST_LOCKS_GUARD:
+        lock = _FORECAST_LOCKS.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _FORECAST_LOCKS[key] = lock
+
+    async with lock:
+        yield
+
+
+async def _forecast_for_period(
+    db: DbSession,
+    submeter_id: uuid.UUID,
+    period_start: date,
+    period_end: date,
+    today: date,
+    now: datetime,
+    visible_from: datetime | None,
+    latitude: float,
+    longitude: float,
+    utility_provider: str | None,
+) -> UnitConsumptionForecast:
+    cached = _cached_forecast(
+        db,
+        submeter_id,
+        period_start,
+        period_end,
+        today,
+        visible_from,
+    )
+    if cached is not None:
+        return cached
+
+    readings = _load_forecast_readings(
+        db,
+        submeter_id,
+        today,
+        now,
+        visible_from,
+    )
+    if readings.empty:
+        result = _insufficient_forecast(period_start, period_end)
+        _store_forecast(
+            db,
+            submeter_id,
+            period_start,
+            period_end,
+            ForecastStatus.INSUFFICIENT_DATA,
+            generated_at=now,
+            visibility_from=visible_from,
+        )
+        return result
+
+    try:
+        result = await forecast_unit_consumption(
+            readings=readings,
+            latitude=latitude,
+            longitude=longitude,
+            future_start=today.isoformat(),
+            future_end=period_end.isoformat(),
+        )
+    except InsufficientForecastData:
+        result = _insufficient_forecast(period_start, period_end)
+        _store_forecast(
+            db,
+            submeter_id,
+            period_start,
+            period_end,
+            ForecastStatus.INSUFFICIENT_DATA,
+            generated_at=now,
+            visibility_from=visible_from,
+        )
+        return result
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Weather data is temporarily unavailable",
+        ) from exc
+
+    daily = calculate_daily_consumption(readings)
+    actual_to_date = daily.loc[
+        (daily["date"].dt.date >= period_start)
+        & (daily["date"].dt.date < today),
+        "consumption",
+    ].sum()
+
+    forecast = result["forecast"]
+    actual_decimal = Decimal(str(actual_to_date)).quantize(Decimal("0.001"))
+    remaining = Decimal(str(forecast["total_mean"])).quantize(Decimal("0.001"))
+    baseline_remaining = Decimal(
+        str(result["baseline_forecast"]["total_mean"])
+    ).quantize(Decimal("0.001"))
+    response = UnitConsumptionForecast(
+        status="ready",
+        period_start=period_start,
+        period_end=period_end,
+        consumption_to_date_kwh=actual_decimal,
+        projected_remaining_kwh=remaining,
+        projected_total_kwh=(actual_decimal + remaining).quantize(Decimal("0.001")),
+        projected_total_lower_kwh=(
+            actual_decimal + Decimal(str(forecast["total_lower"]))
+        ).quantize(Decimal("0.001")),
+        projected_total_upper_kwh=(
+            actual_decimal + Decimal(str(forecast["total_upper"]))
+        ).quantize(Decimal("0.001")),
+        daily_average_baseline_remaining_kwh=baseline_remaining,
+        daily_average_baseline_total_kwh=(actual_decimal + baseline_remaining).quantize(
+            Decimal("0.001")
+        ),
+        weather_fallback_days=result["weather_fallback_days"],
+    )
+    _store_forecast(
+        db,
+        submeter_id,
+        period_start,
+        period_end,
+        ForecastStatus.READY,
+        consumption_to_date_kwh=actual_decimal,
+        projected_total_kwh=(actual_decimal + remaining).quantize(Decimal("0.001")),
+        projected_total_lower_kwh=(
+            actual_decimal + Decimal(str(forecast["total_lower"]))
+        ).quantize(Decimal("0.001")),
+        projected_total_upper_kwh=(
+            actual_decimal + Decimal(str(forecast["total_upper"]))
+        ).quantize(Decimal("0.001")),
+        daily_average_baseline_remaining_kwh=baseline_remaining,
+        daily_average_baseline_total_kwh=(actual_decimal + baseline_remaining).quantize(
+            Decimal("0.001")
+        ),
+        weather_fallback_days=result["weather_fallback_days"],
+        utility_provider=utility_provider,
+        today=today,
+        generated_at=now,
+        visibility_from=visible_from,
+    )
+    return response
+
+
 @router.get("", response_model=list[UnitOut])
 def list_units(user: VerifiedUser, db: DbSession, now: Now) -> list[UnitOut]:
     """Units this user may see: own properties (landlord), active rooms (tenant), all (admin)."""
@@ -322,120 +476,23 @@ async def unit_forecast(
             )
         return result
 
-    cached = _cached_forecast(
-        db,
+    async with _forecast_lock(
         submeter.submeter_id,
         period_start,
         period_end,
-        today,
-        visible_from,
-    )
-    if cached is not None:
-        return cached
-
-    readings = _load_forecast_readings(
-        db,
-        submeter.submeter_id,
-        today,
-        now,
-        visible_from,
-    )
-    if readings.empty:
-        result = _insufficient_forecast(period_start, period_end)
-        _store_forecast(
+    ):
+        return await _forecast_for_period(
             db,
             submeter.submeter_id,
             period_start,
             period_end,
-            ForecastStatus.INSUFFICIENT_DATA,
-            generated_at=now,
-            visibility_from=visible_from,
+            today,
+            now,
+            visible_from,
+            float(room.property.latitude),
+            float(room.property.longitude),
+            room.property.utility_provider,
         )
-        return result
-
-    try:
-        result = await forecast_unit_consumption(
-            readings=readings,
-            latitude=float(room.property.latitude),
-            longitude=float(room.property.longitude),
-            future_start=today.isoformat(),
-            future_end=period_end.isoformat(),
-        )
-    except InsufficientForecastData:
-        result = _insufficient_forecast(period_start, period_end)
-        _store_forecast(
-            db,
-            submeter.submeter_id,
-            period_start,
-            period_end,
-            ForecastStatus.INSUFFICIENT_DATA,
-            generated_at=now,
-            visibility_from=visible_from,
-        )
-        return result
-    except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Weather data is temporarily unavailable",
-        ) from exc
-
-    daily = calculate_daily_consumption(readings)
-    actual_to_date = daily.loc[
-        (daily["date"].dt.date >= period_start)
-        & (daily["date"].dt.date < today),
-        "consumption",
-    ].sum()
-
-    forecast = result["forecast"]
-    actual_decimal = Decimal(str(actual_to_date)).quantize(Decimal("0.001"))
-    remaining = Decimal(str(forecast["total_mean"])).quantize(Decimal("0.001"))
-    baseline_remaining = Decimal(
-        str(result["baseline_forecast"]["total_mean"])
-    ).quantize(Decimal("0.001"))
-    response = UnitConsumptionForecast(
-        status="ready",
-        period_start=period_start,
-        period_end=period_end,
-        consumption_to_date_kwh=actual_decimal,
-        projected_remaining_kwh=remaining,
-        projected_total_kwh=(actual_decimal + remaining).quantize(Decimal("0.001")),
-        projected_total_lower_kwh=(
-            actual_decimal + Decimal(str(forecast["total_lower"]))
-        ).quantize(Decimal("0.001")),
-        projected_total_upper_kwh=(
-            actual_decimal + Decimal(str(forecast["total_upper"]))
-        ).quantize(Decimal("0.001")),
-        daily_average_baseline_remaining_kwh=baseline_remaining,
-        daily_average_baseline_total_kwh=(actual_decimal + baseline_remaining).quantize(
-            Decimal("0.001")
-        ),
-        weather_fallback_days=result["weather_fallback_days"],
-    )
-    _store_forecast(
-        db,
-        submeter.submeter_id,
-        period_start,
-        period_end,
-        ForecastStatus.READY,
-        consumption_to_date_kwh=actual_decimal,
-        projected_total_kwh=(actual_decimal + remaining).quantize(Decimal("0.001")),
-        projected_total_lower_kwh=(actual_decimal + Decimal(str(forecast["total_lower"]))).quantize(
-            Decimal("0.001")
-        ),
-        projected_total_upper_kwh=(actual_decimal + Decimal(str(forecast["total_upper"]))).quantize(
-            Decimal("0.001")
-        ),
-        daily_average_baseline_remaining_kwh=baseline_remaining,
-        daily_average_baseline_total_kwh=(actual_decimal + baseline_remaining).quantize(
-            Decimal("0.001")
-        ),
-        weather_fallback_days=result["weather_fallback_days"],
-        utility_provider=room.property.utility_provider,
-        today=today,
-        generated_at=now,
-        visibility_from=visible_from,
-    )
-    return response
 
 
 @router.post("/{unit_id}/evaluate-forecast", response_model=ForecastEvaluation)

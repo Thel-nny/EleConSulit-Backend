@@ -1,7 +1,7 @@
 """admin login codes
 
 Revision ID: b8d4e2f6a1c3
-Revises: e3d719fc041a
+Revises: 23a967f82500
 Create Date: 2026-12-31
 
 """
@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "b8d4e2f6a1c3"
-down_revision = "e3d719fc041a"
+down_revision = "23a967f82500"
 branch_labels = None
 depends_on = None
 

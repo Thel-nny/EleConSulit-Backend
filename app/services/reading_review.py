@@ -1,9 +1,12 @@
 import uuid
 from decimal import Decimal
+from pathlib import Path
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+from app.core.config import settings
 
 from app.models import (
     AuditLog,
@@ -22,8 +25,12 @@ from app.schemas.admin import (
     PreviousReading,
     ReviewIn,
 )
+from app.services.usage_recalculation import recalculate_bills_for_submeter
 
 HISTORY_LENGTH = 10
+
+# Only image files are served, with a type picked by the server, never the stored name.
+IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 
 _NEW_STATUS = {
     "APPROVE": ReadingStatus.ACCEPTED,
@@ -39,6 +46,25 @@ _ACTION = {
 
 def _not_found() -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reading not found")
+
+
+def image_file(db: Session, reading_id: uuid.UUID) -> tuple[Path, str]:
+    """The reading's cropped meter image on disk and its media type."""
+    reading = db.get(MeterReading, reading_id)
+    if reading is None:
+        raise _not_found()
+    missing = HTTPException(status.HTTP_404_NOT_FOUND, detail="This reading has no image")
+    if not reading.image_path:
+        raise missing
+    base = Path(settings.upload_dir).resolve()
+    path = (base / reading.image_path).resolve()
+    # Refuse any path that would leave the upload folder.
+    if base not in path.parents or not path.is_file():
+        raise missing
+    media_type = IMAGE_TYPES.get(path.suffix.lower())
+    if media_type is None:
+        raise missing
+    return path, media_type
 
 
 def _kwh_text(value: Decimal | None) -> str | None:
@@ -161,4 +187,14 @@ def review_reading(
     )
     db.add(log)
     db.flush()
+    if reading.status == ReadingStatus.ACCEPTED:
+        submeter = db.get(Submeter, reading.submeter_id)
+        if submeter is None:
+            raise RuntimeError(f"Submeter not found for reading {reading.reading_id}")
+        recalculate_bills_for_submeter(
+            db,
+            submeter,
+            trigger_reading_id=reading.reading_id,
+            actor_id=admin.user_id,
+        )
     return reading, log

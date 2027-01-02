@@ -4,6 +4,8 @@ Run from the backend root:  python -m app.devtools.seed
 Safe to run more than once: existing demo data is reused and the sample bill is not duplicated.
 """
 
+import hashlib
+import secrets
 from datetime import timedelta
 from decimal import Decimal
 
@@ -15,6 +17,7 @@ from app.core.config import settings
 from app.core.security import hash_password
 from app.db import SessionLocal
 from app.models import (
+    Device,
     Bill,
     BillStatus,
     BillingPeriod,
@@ -40,6 +43,7 @@ DEMO_USERS = [
 ]
 DEMO_PASSWORD = "demo12345"
 DEMO_PROPERTY = "Demo Boarding House"
+DEMO_DEVICE_SERIAL = "ESP-DEMO-001"
 
 
 def _ensure(db: Session, email: str, first: str, last: str, role: Role, password: str) -> User:
@@ -63,7 +67,48 @@ def _ensure(db: Session, email: str, first: str, last: str, role: Role, password
     return user
 
 
+def _ensure_demo_device(db: Session, submeter: Submeter) -> Device:
+    device = db.scalar(select(Device).where(Device.submeter_id == submeter.submeter_id))
+    if device is not None:
+        print(f"exists   demo device {device.serial_number} ({device.device_id})")
+        return device
+
+    device = db.scalar(select(Device).where(Device.serial_number == DEMO_DEVICE_SERIAL))
+    if device is not None:
+        raise RuntimeError(
+            f"{DEMO_DEVICE_SERIAL} already exists but is not paired with the demo submeter"
+        )
+
+    device = Device(
+        submeter_id=submeter.submeter_id,
+        serial_number=DEMO_DEVICE_SERIAL,
+        device_key_hash=hashlib.sha256(secrets.token_bytes(32)).hexdigest(),
+    )
+    db.add(device)
+    db.flush()
+    print(f"created  demo device {device.serial_number} ({device.device_id})")
+    return device
+
+
 def _demo_property(db: Session, landlord: User, tenant: User) -> None:
+    prop = db.scalar(
+        select(Property).where(
+            Property.landlord_id == landlord.user_id,
+            Property.name == DEMO_PROPERTY,
+        )
+    )
+    if prop is not None:
+        print(f"exists   {DEMO_PROPERTY}")
+        submeter = db.scalar(
+            select(Submeter)
+            .join(Room, Room.room_id == Submeter.room_id)
+            .where(Room.property_id == prop.property_id, Room.name == "Room 1")
+        )
+        if submeter is None:
+            raise RuntimeError(f"{DEMO_PROPERTY} has no submeter for Room 1")
+        _ensure_demo_device(db, submeter)
+        return
+
     now = get_now()
     today = manila_today(now)
     month_start = today.replace(day=1)
@@ -93,6 +138,7 @@ def _demo_property(db: Session, landlord: User, tenant: User) -> None:
         )
         db.add_all([prop, room, submeter])
         db.flush()
+    _ensure_demo_device(db, submeter)
         db.add(TenantAssignment(tenant_id=tenant.user_id, room_id=room.room_id, start_date=month_start))
 
         # One accepted reading per day this month, about 4 kWh/day, plus one just now.

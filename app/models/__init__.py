@@ -11,7 +11,7 @@ from app.models.billing import (
     PaymentProofStatus,
 )
 
-from app.models.device import Device
+from app.models.device import AlertSeverity, AlertType, Device, DeviceAlert, DeviceHeartbeat
 from app.models.invite import (
     EmailVerification,
     JoinRequest,
@@ -31,6 +31,8 @@ from app.models.reading import (
 from app.models.user import Role, User
 
 __all__ = [
+    "AlertSeverity",
+    "AlertType",
     "AuditLog",
     "Bill",
     "BillOverhead",
@@ -38,6 +40,8 @@ __all__ = [
     "BillingPeriod",
     "BillingPeriodStatus",
     "Device",
+    "DeviceAlert",
+    "DeviceHeartbeat",
     "EmailVerification",
     "Forecast",
     "ForecastStatus",

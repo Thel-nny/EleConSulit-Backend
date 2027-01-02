@@ -116,7 +116,8 @@ class DeviceIn(BaseModel):
     @field_validator("serial_number")
     @classmethod
     def serial_not_blank(cls, value: str) -> str:
-        value = value.strip()
+        # One case, so esp-0001 and ESP-0001 can't become two devices with two keys.
+        value = value.strip().upper()
         if not value:
             raise ValueError("Enter the device's serial number")
         return value

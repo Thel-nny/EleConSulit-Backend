@@ -143,8 +143,8 @@ def _audit(
 
 def register_device(db: Session, admin: User, body: DeviceIn) -> tuple[Device, str]:
     """Adds an unpaired device. Returns the raw key, which is never stored or shown again."""
-    serial = body.serial_number
-    if db.scalar(select(Device).where(Device.serial_number == serial)) is not None:
+    serial = body.serial_number  # already upper case (DeviceIn)
+    if db.scalar(select(Device).where(func.upper(Device.serial_number) == serial)) is not None:
         raise _conflict(f"A device with serial number {serial} is already registered")
 
     key, key_hash = new_device_key()
@@ -201,6 +201,26 @@ def unbind_device(db: Session, admin: User, device_id: uuid.UUID, reason: str) -
     _audit(db, admin, "device.unbound", device, old, None, reason)
     db.flush()
     return device
+
+
+def reissue_device_key(db: Session, admin: User, device_id: uuid.UUID, reason: str) -> tuple[Device, str]:
+    """Gives the device a new key and clears a revoke, so the same board can be used again.
+    The old key stops working at once. Returns the raw key, shown only once."""
+    device = _locked_device(db, device_id)
+    was_revoked = device.key_revoked_at is not None
+    key, device.device_key_hash = new_device_key()
+    device.key_revoked_at = None
+    _audit(
+        db,
+        admin,
+        "device.key_reissued",
+        device,
+        {"key_revoked": was_revoked},
+        {"key_revoked": False},
+        reason,
+    )
+    db.flush()
+    return device, key
 
 
 def revoke_device_key(db: Session, admin: User, device_id: uuid.UUID, reason: str, now: datetime) -> Device:

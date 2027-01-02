@@ -71,6 +71,20 @@ def test_duplicate_serial_is_refused(client: TestClient, rooms: dict[str, Room])
     assert post(client, "", serial_number="   ").status_code == 422
 
 
+def test_serials_are_one_case(client: TestClient, db: Session, rooms: dict[str, Room]):
+    created = register(client, "esp-0001")
+    assert created["serial_number"] == "ESP-0001"
+    for typed in ("ESP-0001", "Esp-0001", " esp-0001 "):
+        assert post(client, "", serial_number=typed).status_code == 409
+    assert len(db.scalars(select(Device)).all()) == 1
+
+
+def test_serial_check_ignores_case_of_older_rows(client: TestClient, db: Session, rooms: dict[str, Room]):
+    db.add(Device(serial_number="esp-old", device_key_hash="b" * 64))
+    db.commit()
+    assert post(client, "", serial_number="ESP-OLD").status_code == 409
+
+
 def test_bind_pairs_with_the_unit_and_is_audited(client: TestClient, db: Session, rooms: dict[str, Room]):
     device = register(client)
     res = post(client, f"/{device['id']}/bind", unit_id=str(rooms["Room 1"].room_id))
@@ -139,7 +153,53 @@ def test_revoke_unpairs_and_blocks_pairing(client: TestClient, db: Session, room
     assert log.old_value["pairing"]["unit_name"] == "Room 1"
 
 
-@pytest.mark.parametrize("path", ["", "/{id}/bind", "/{id}/unbind", "/{id}/revoke"])
+def test_revoked_device_gets_a_new_key_and_can_be_paired_again(
+    client: TestClient, db: Session, rooms: dict[str, Room]
+):
+    device = register(client)
+    room1 = str(rooms["Room 1"].room_id)
+    post(client, f"/{device['id']}/bind", unit_id=room1)
+    post(client, f"/{device['id']}/revoke", reason="Key may have leaked")
+
+    res = post(client, f"/{device['id']}/rekey", reason="Reflashed the board")
+    assert res.status_code == 200, res.text
+    out = res.json()
+    new_key = out["device_key"]
+    assert new_key != device["device_key"]
+    assert out["key_revoked"] is False
+    assert out["unit_id"] is None  # pair it again after a revoke
+
+    stored = db.get(Device, uuid.UUID(device["id"]))
+    db.refresh(stored)
+    assert stored.device_key_hash == hashlib.sha256(new_key.encode()).hexdigest()
+    assert stored.device_key_hash != hashlib.sha256(device["device_key"].encode()).hexdigest()
+
+    assert post(client, f"/{device['id']}/bind", unit_id=room1).status_code == 200
+    listed = client.get("/v1/admin/devices", headers=auth_header(client, ADMIN)).json()
+    assert "device_key" not in listed[0]
+
+    log = db.scalar(select(AuditLog).where(AuditLog.action == "device.key_reissued"))
+    assert log is not None
+    assert log.reason == "Reflashed the board"
+    assert log.old_value == {"key_revoked": True}
+
+
+def test_active_device_key_can_be_rotated(client: TestClient, db: Session, rooms: dict[str, Room]):
+    device = register(client)
+    room1 = str(rooms["Room 1"].room_id)
+    post(client, f"/{device['id']}/bind", unit_id=room1)
+    out = post(client, f"/{device['id']}/rekey", reason="Routine rotation").json()
+    assert out["device_key"] != device["device_key"]
+    assert out["unit_id"] == room1  # an active device keeps its pairing
+
+
+def test_rekey_needs_a_reason_and_a_known_device(client: TestClient, rooms: dict[str, Room]):
+    device = register(client)
+    assert post(client, f"/{device['id']}/rekey", reason="  ").status_code == 422
+    assert post(client, f"/{uuid.uuid4()}/rekey", reason="x").status_code == 404
+
+
+@pytest.mark.parametrize("path", ["", "/{id}/bind", "/{id}/unbind", "/{id}/revoke", "/{id}/rekey"])
 def test_landlords_and_tenants_are_denied(client: TestClient, rooms: dict[str, Room], path: str):
     device = register(client)
     url = f"/v1/admin/devices{path.format(id=device['id'])}"

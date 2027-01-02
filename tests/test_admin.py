@@ -151,6 +151,97 @@ def test_approve(client: TestClient, world: World):
     assert Decimal(res.json()["reading"]["reading_kwh"]) == Decimal("1023.4")
 
 
+def test_accepting_late_reading_updates_drafts_and_logs_finalized_discrepancies(
+    client: TestClient, db: Session, world: World
+):
+    submeter = db.get(Submeter, world.flagged.submeter_id)
+    assert submeter is not None
+    room = db.get(Room, submeter.room_id)
+    tenant = db.scalar(select(User).where(User.email == "tenant@test.local"))
+    assert room is not None and tenant is not None
+
+    assignment = TenantAssignment(
+        tenant_id=tenant.user_id,
+        room_id=room.room_id,
+        start_date=date(2026, 12, 1),
+    )
+    period = BillingPeriod(
+        property_id=room.property_id,
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 31),
+    )
+    db.add_all([assignment, period])
+    db.flush()
+
+    rate = Decimal("14.2537")
+    old_kwh = Decimal("203.100")
+    old_charge = (old_kwh * rate).quantize(Decimal("0.01"))
+    bills = {
+        bill_status: Bill(
+            assignment_id=assignment.assignment_id,
+            billing_period_id=period.billing_period_id,
+            version=version,
+            previous_reading_id=None,
+            current_reading_id=world.accepted[1].reading_id,
+            previous_reading_kwh=Decimal("1000.000"),
+            current_reading_kwh=Decimal("1203.100"),
+            total_kwh=old_kwh,
+            rate_per_kwh=rate,
+            electricity_charge=old_charge,
+            total_amount=old_charge + Decimal("10.00"),
+            status=bill_status,
+        )
+        for version, bill_status in enumerate(
+            (BillStatus.DRAFT, BillStatus.SENT, BillStatus.PAID), start=1
+        )
+    }
+    db.add_all(bills.values())
+    db.commit()
+
+    response = review(
+        client,
+        world.flagged.reading_id,
+        decision="CORRECT",
+        reason="Delayed reading confirmed",
+        corrected_kwh="1205.000",
+    )
+
+    assert response.status_code == 200, response.text
+    draft = bills[BillStatus.DRAFT]
+    new_kwh = Decimal("205.000")
+    new_charge = (new_kwh * rate).quantize(Decimal("0.01"))
+    assert draft.status == BillStatus.DRAFT
+    assert draft.current_reading_id == world.flagged.reading_id
+    assert draft.current_reading_kwh == Decimal("1205.000")
+    assert draft.total_kwh == new_kwh
+    assert draft.electricity_charge == new_charge
+    assert draft.total_amount == new_charge + Decimal("10.00")
+
+    for bill_status in (BillStatus.SENT, BillStatus.PAID):
+        finalized = bills[bill_status]
+        assert finalized.status == bill_status
+        assert finalized.current_reading_id == world.accepted[1].reading_id
+        assert finalized.current_reading_kwh == Decimal("1203.100")
+        assert finalized.total_kwh == old_kwh
+        assert finalized.electricity_charge == old_charge
+        assert finalized.total_amount == old_charge + Decimal("10.00")
+
+    discrepancy_logs = list(
+        db.scalars(
+            select(AuditLog).where(AuditLog.action == "bill.usage_discrepancy")
+        )
+    )
+    assert {log.entity_id for log in discrepancy_logs} == {
+        bills[BillStatus.SENT].bill_id,
+        bills[BillStatus.PAID].bill_id,
+    }
+    assert all(
+        log.new_value["total_kwh"] == "205.000"
+        and log.new_value["trigger_reading_id"] == str(world.flagged.reading_id)
+        for log in discrepancy_logs
+    )
+
+
 def test_reviewed_reading_cannot_be_reviewed_again(client: TestClient, world: World):
     review(client, world.flagged.reading_id, decision="REJECT", reason="Blurry")
     assert review(client, world.flagged.reading_id, decision="APPROVE", reason="x").status_code == 409

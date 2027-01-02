@@ -10,10 +10,11 @@ from decimal import Decimal
 from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
 
-from app.core.clock import MANILA, as_utc, manila_day_start, manila_today
+from app.core.clock import MANILA, as_utc, manila_today
 from app.core.config import settings
 from app.models import Forecast, ForecastStatus, MeterReading, ReadingStatus, Room, Submeter
 from app.schemas.units import ForecastOut, UnitSummary
+from app.services.usage import aggregate_usage
 
 KWH = Decimal("0.001")
 PHP = Decimal("0.01")
@@ -75,9 +76,12 @@ def manila_day_start_of(day: date) -> datetime:
     return datetime.combine(day, datetime.min.time(), MANILA).astimezone(timezone.utc)
 
 
-def build_summary(db: Session, room: Room, now: datetime, since: date | None = None) -> UnitSummary:
+def build_summary(db: Session, room: Room, now: datetime, since: datetime | None = None) -> UnitSummary:
     submeter = room.submeter
-    since_at = manila_day_start_of(since) if since is not None else None
+    since_at = since
+    since = manila_today(since_at) if since_at else None
+    partial_day = since_at is not None and since_at > manila_day_start_of(since)
+    forecast_start = since + timedelta(days=1) if partial_day else since
     if submeter is None:  # room registered but no submeter set up yet
         return UnitSummary(
             unit_id=room.room_id,
@@ -110,23 +114,26 @@ def build_summary(db: Session, room: Room, now: datetime, since: date | None = N
             reading_at=None,
             reading_status="none",
             has_pending_review=has_pending_review,
-            forecast=_forecast(db, submeter, now, since),
+            forecast=_forecast(db, submeter, now, forecast_start),
         )
 
     reading_at = as_utc(latest.captured_at)
     stale_after = timedelta(minutes=settings.reading_stale_after_minutes)
     reading_status = "stale" if as_utc(now) - reading_at > stale_after else "fresh"
 
-    # Today's use = latest reading today - last reading before midnight (Manila).
-    # Falls back to the landlord's initial reading for a meter set up today.
+    # Rebuild usage from the capture-time-ordered reading history.
     consumption_today = None
-    day_start = manila_day_start(now)
-    if reading_at >= day_start:
-        baseline = _latest_accepted(db, submeter.submeter_id, before=day_start)
-        if baseline is not None:
-            consumption_today = latest.reading_kwh - baseline.reading_kwh
-        elif submeter.initial_reading_date <= manila_today(now):
-            consumption_today = latest.reading_kwh - submeter.initial_reading_kwh
+    today = manila_today(now)
+    if reading_at.astimezone(MANILA).date() == today:
+        readings = db.scalars(
+            select(MeterReading).where(MeterReading.submeter_id == submeter.submeter_id)
+        )
+        usage = aggregate_usage(
+            readings,
+            submeter.initial_reading_kwh,
+            submeter.initial_reading_date,
+        )
+        consumption_today = usage.daily_kwh.get(today, Decimal("0.000"))
 
     return UnitSummary(
         unit_id=room.room_id,
@@ -135,5 +142,5 @@ def build_summary(db: Session, room: Room, now: datetime, since: date | None = N
         reading_at=reading_at,
         reading_status=reading_status,
         has_pending_review=has_pending_review,
-        forecast=_forecast(db, submeter, now, since),
+        forecast=_forecast(db, submeter, now, forecast_start),
     )

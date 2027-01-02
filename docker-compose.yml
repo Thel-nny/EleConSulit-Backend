@@ -19,15 +19,19 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://eleconsulit:eleconsulit@db:5432/eleconsulit
       UPLOAD_DIR: /app/uploads
+      MODEL_REPO_ID: ${MODEL_REPO_ID}
+      HF_TOKEN: ${HF_TOKEN}
     ports: ["8000:8000"]
     depends_on:
-      db: {condition: service_healthy}
+      db: { condition: service_healthy }
     volumes:
       - ./app:/app/app
       - uploads:/app/uploads
       - ./migrations:/app/migrations
       - ./alembic.ini:/app/alembic.ini
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    command: >
+      sh -c "python scripts/download_model.py &&
+            uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
   adminer:
     image: adminer:4
     ports: ["8080:8080"]

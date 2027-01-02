@@ -25,6 +25,7 @@ from app.schemas.admin import (
     PreviousReading,
     ReviewIn,
 )
+from app.services.usage_recalculation import recalculate_bills_for_submeter
 
 HISTORY_LENGTH = 10
 
@@ -186,4 +187,14 @@ def review_reading(
     )
     db.add(log)
     db.flush()
+    if reading.status == ReadingStatus.ACCEPTED:
+        submeter = db.get(Submeter, reading.submeter_id)
+        if submeter is None:
+            raise RuntimeError(f"Submeter not found for reading {reading.reading_id}")
+        recalculate_bills_for_submeter(
+            db,
+            submeter,
+            trigger_reading_id=reading.reading_id,
+            actor_id=admin.user_id,
+        )
     return reading, log

@@ -1,7 +1,7 @@
 from pathlib import Path
 import cv2
 
-from scripts.predict import detect_and_crop
+from app.services.ocr.detection import detect_and_crop
 from app.services.ocr.preprocessing import (
     load_image,
     preprocess_image

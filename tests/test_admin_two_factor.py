@@ -6,7 +6,8 @@ import pytest
 from sqlalchemy import select, update
 
 from app.core.clock import get_now
-from app.models import AdminLoginCode, AuditLog, Role
+from app.models import AdminLoginCode, AuditLog, Role, User
+from app.services.accounts import MAX_ADMIN_CODES_PER_DAY
 from tests.conftest import admin_code, auth_header, make_user, password_only_header
 
 ADMIN = "admin@test.local"
@@ -130,5 +131,38 @@ def test_signing_in_again_after_a_used_code_sends_a_new_one(client, users):
     headers = password_only_header(client, ADMIN)
     assert verify(client, headers, admin_code(client, headers)).status_code == 200
     # Signed out and back in within the minute: no wait, because no code is pending.
+    headers = password_only_header(client, ADMIN)
+    assert verify(client, headers, admin_code(client, headers)).status_code == 200
+
+
+def sent_earlier(db, hours_ago: list[float]) -> None:
+    """Adds used codes as if they were sent that many hours ago."""
+    admin = db.scalar(select(User).where(User.email == ADMIN))
+    now = get_now()
+    for h in hours_ago:
+        at = now - timedelta(hours=h)
+        db.add(
+            AdminLoginCode(
+                user_id=admin.user_id,
+                code_hash="x" * 64,
+                expires_at=at + timedelta(minutes=15),
+                created_at=at,
+                used_at=at,
+            )
+        )
+    db.commit()
+
+
+def test_daily_code_limit(client, users, db):
+    # The oldest of today's codes was sent 23 hours ago, so sending opens up in about an hour.
+    sent_earlier(db, [23] + [2] * (MAX_ADMIN_CODES_PER_DAY - 1))
+    res = client.post("/v1/auth/admin/send-code", headers=password_only_header(client, ADMIN))
+    assert res.status_code == 429
+    assert "Too many sign-in codes today" in res.json()["detail"]
+    assert 3000 < int(res.headers["Retry-After"]) <= 3601
+
+
+def test_codes_older_than_a_day_do_not_count(client, users, db):
+    sent_earlier(db, [25] * MAX_ADMIN_CODES_PER_DAY + [2] * (MAX_ADMIN_CODES_PER_DAY - 1))
     headers = password_only_header(client, ADMIN)
     assert verify(client, headers, admin_code(client, headers)).status_code == 200

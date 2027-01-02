@@ -24,6 +24,7 @@ from app.services.accounts import (
     MAX_MOBILE_CODES_PER_DAY,
     MAX_TEXTS_PER_NUMBER_PER_DAY,
     CodeCheck,
+    admin_code_day_wait,
     admin_code_email,
     admin_code_wait,
     cancel_mobile_codes,
@@ -229,6 +230,13 @@ def send_admin_code(
             status.HTTP_429_TOO_MANY_REQUESTS,
             f"Please wait {wait} seconds before asking for a new code",
             headers={"Retry-After": str(wait)},
+        )
+    day_wait = admin_code_day_wait(db, user, now)
+    if day_wait > 0:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many sign-in codes today. Please try again later",
+            headers={"Retry-After": str(day_wait)},
         )
     code = issue_admin_code(db, user, now)
     db.commit()

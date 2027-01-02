@@ -211,6 +211,24 @@ def admin_code_wait(db: Session, user: User, now: datetime) -> int:
     return _resend_wait(db, AdminLoginCode, user, now) if pending else 0
 
 
+# 5 guesses per code, so at most 100 guesses a day even with the admin password.
+MAX_ADMIN_CODES_PER_DAY = 20
+
+
+def admin_code_day_wait(db: Session, user: User, now: datetime) -> int:
+    """Seconds until another admin code may be sent today (0 = under the daily limit)."""
+    sent = db.scalars(
+        select(AdminLoginCode.created_at)
+        .where(AdminLoginCode.user_id == user.user_id, AdminLoginCode.created_at > now - timedelta(days=1))
+        .order_by(AdminLoginCode.created_at)
+    ).all()
+    if len(sent) < MAX_ADMIN_CODES_PER_DAY:
+        return 0
+    # Opens up again when the oldest code that counts toward the limit is a day old.
+    frees_up = as_utc(sent[len(sent) - MAX_ADMIN_CODES_PER_DAY]) + timedelta(days=1)
+    return max(1, int((frees_up - now).total_seconds()) + 1)
+
+
 def check_admin_code(db: Session, user: User, code: str, now: datetime) -> CodeCheck:
     return _check_code(db, AdminLoginCode, user, code, now)
 

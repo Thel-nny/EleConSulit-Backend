@@ -9,6 +9,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    Integer,
     Numeric,
     String,
     UniqueConstraint,
@@ -75,7 +76,15 @@ class Forecast(Base):
     """Month-end bill estimate. Written by the forecasting job (placeholder in Sprint 1)."""
 
     __tablename__ = "forecasts"
-    __table_args__ = (Index("ix_forecasts_submeter_generated", "submeter_id", "generated_at"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "submeter_id",
+            "period_start",
+            "period_end",
+            name="uq_forecasts_submeter_period",
+        ),
+        Index("ix_forecasts_submeter_generated", "submeter_id", "generated_at"),
+    )
 
     forecast_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     submeter_id: Mapped[uuid.UUID] = mapped_column(
@@ -83,11 +92,19 @@ class Forecast(Base):
     )
     period_start: Mapped[date] = mapped_column(Date)
     period_end: Mapped[date] = mapped_column(Date)
+    visibility_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[ForecastStatus] = mapped_column(
         Enum(ForecastStatus, native_enum=False, length=20, create_constraint=True, name="forecast_status")
     )
     consumption_to_date_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
     projected_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    projected_total_lower_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    projected_total_upper_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    daily_average_baseline_remaining_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    daily_average_baseline_total_kwh: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    weather_fallback_days: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     # Always shown as a range in the app, never as a single final amount.
     projected_cost_mean: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     projected_cost_low: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))

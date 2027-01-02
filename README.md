@@ -172,7 +172,7 @@ They are read by `app/core/config.py`. **Required** ones have no default: the AP
 | `SMS_SENDER_NAME`             | _(empty)_                            | A sender name approved in your Semaphore account; empty uses Semaphore's default                                                                                            |
 | `UPLOAD_DIR`                  | `uploads`                            | Folder for uploaded files (payment proofs). Never served publicly. Docker uses `/app/uploads`.                                                                              |
 | `OCR_CONFIDENCE_THRESHOLD`    | `60`                                 | Readings below this OCR confidence (0–100) are flagged for review                                                                                                           |
-| `BILLING_OVERDUE_OFFSET_DAYS` | _(unset)_ | Nonnegative days after the due date. Leave unset until approved to disable automatic overdue transitions. Zero marks unpaid bills overdue the next Manila day. |
+| `BILLING_OVERDUE_OFFSET_DAYS` | _(unset)_                            | Nonnegative days after the due date. Leave unset until approved to disable automatic overdue transitions. Zero marks unpaid bills overdue the next Manila day.              |
 | `READING_STALE_AFTER_MINUTES` | `180`                                | After this long, the latest accepted reading is shown as "stale"                                                                                                            |
 | `CDD_REFERENCE_TEMP_C`        | `24`                                 | Reference temperature for cooling degree days (forecast)                                                                                                                    |
 | `WEATHER_OFFLINE`             | `false`                              | `true` skips Open-Meteo weather calls (work offline)                                                                                                                        |
@@ -219,28 +219,31 @@ With Docker only (no `.venv`), prefix any of them with `docker compose exec api`
 | Approve the tenant          | Sign in as `landlord@demo.local` and open **Requests**.                                                                                                                                                                                       |
 | Forgot password             | Tap **Forgot password?** on sign-in. The reset code appears in the API logs.                                                                                                                                                                  |
 | Try the API without the app | Open http://localhost:8000/docs, call `POST /v1/auth/login`, copy `access_token`, click **Authorize**, paste it, then try `GET /v1/me`.                                                                                                       |
+| Forecast month-end use      | With a verified account and a unit with accepted readings and property coordinates, call `POST /v1/units/{unit_id}/forecast`.                                                                                                                 |
+
+The forecast response includes month-to-date consumption through yesterday (Manila time), projected use for today through month-end, and a 90% Bayesian prediction interval. Forecasts need at least 14 matched daily consumption and weather observations. Days beyond Open-Meteo's 16-day forecast horizon use the historical mean cooling degree days; `weather_fallback_days` reports how many. The endpoint returns `503` if weather access fails or `WEATHER_OFFLINE=true`.
 
 ---
 
 ## Tech Stack
 
-| Area               | Tool                                               |
-| ------------------ | -------------------------------------------------- |
-| Language           | Python 3.12                                        |
-| Web framework      | FastAPI + Uvicorn                                  |
-| Database           | PostgreSQL 16 (local, Docker) / Neon (hosted)      |
-| ORM and migrations | SQLAlchemy 2 + Alembic                             |
-| Settings           | pydantic-settings (reads `.env`)                   |
-| Auth               | JWT (PyJWT) + bcrypt password hashing              |
-| Email / SMS codes  | SMTP (e.g. Gmail) / Semaphore                      |
+| Area               | Tool                                                  |
+| ------------------ | ----------------------------------------------------- |
+| Language           | Python 3.12                                           |
+| Web framework      | FastAPI + Uvicorn                                     |
+| Database           | PostgreSQL 16 (local, Docker) / Neon (hosted)         |
+| ORM and migrations | SQLAlchemy 2 + Alembic                                |
+| Settings           | pydantic-settings (reads `.env`)                      |
+| Auth               | JWT (PyJWT) + bcrypt password hashing                 |
+| Email / SMS codes  | SMTP (e.g. Gmail) / Semaphore                         |
 | OCR                | RF-DETR (meter-display detection), OpenCV + PaddleOCR |
-| Forecasting        | NumPy, Bayesian degree-day regression              |
-| Weather data       | Open-Meteo API (via httpx)                         |
-| Scheduled jobs     | APScheduler (cutoff billing, daily notifications)  |
-| Tests              | pytest                                             |
-| Containers         | Docker + Docker Compose                            |
-| Hosting            | Render (API), Neon (database)                      |
-| Firmware           | Arduino framework + PlatformIO                     |
+| Forecasting        | pandas, PyMC Bayesian degree-day regression           |
+| Weather data       | Open-Meteo API (via httpx)                            |
+| Scheduled jobs     | APScheduler (cutoff billing, daily notifications)     |
+| Tests              | pytest                                                |
+| Containers         | Docker + Docker Compose                               |
+| Hosting            | Render (API), Neon (database)                         |
+| Firmware           | Arduino framework + PlatformIO                        |
 
 ---
 
@@ -262,7 +265,7 @@ EleConSulit-Backend/
 │   ├── models/              # Database tables: users, properties/rooms, devices, readings, billing, invites, rates, audit
 │   ├── schemas/             # Request/response shapes: auth, join, units, bills
 │   ├── routers/             # Endpoints: auth, invites (join codes/requests), properties, units, bills
-│   ├── services/            # Logic: access rules, accounts, joining, login limits, summaries, payment proofs
+│   ├── services/            # Logic: access rules, accounts, forecasting, summaries, payment proofs
 │   └── devtools/            # seed, make_room_qr, send_test_code (development only)
 ├── migrations/              # Alembic migration scripts (migrations/versions/)
 ├── alembic.ini              # Alembic configuration

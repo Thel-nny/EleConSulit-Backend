@@ -1,5 +1,6 @@
 """Criterion 4 (access control) and criterion 6 (summary contract)."""
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -22,6 +23,7 @@ from app.models import (
     Room,
     Submeter,
     TenantAssignment,
+    User,
 )
 from tests.conftest import auth_header, make_user
 
@@ -43,6 +45,7 @@ class World:
     room_a: Room
     room_b: Room
     submeter_a: Submeter
+    tenant_a_id: uuid.UUID
 
 
 def make_room(db: Session, landlord_id: uuid.UUID, name: str, with_submeter: bool = True) -> Room:
@@ -91,7 +94,12 @@ def world(db: Session) -> World:
         ]
     )
     db.commit()
-    return World(room_a=room_a, room_b=room_b, submeter_a=room_a.submeter)
+    return World(
+        room_a=room_a,
+        room_b=room_b,
+        submeter_a=room_a.submeter,
+        tenant_a_id=tenant_a.user_id,
+    )
 
 
 def summary(client, email: str, room: Room):
@@ -313,6 +321,52 @@ def test_same_day_replacement_cannot_read_former_tenant_captures(client, world, 
     assert client.get(url + "/summary", headers=headers).json()["consumption_today_kwh"] is None
 
 
+def test_forecast_does_not_read_before_same_day_handoff(client, world, db):
+    world.room_a.property.latitude = Decimal("10.720200")
+    world.room_a.property.longitude = Decimal("122.562100")
+    old = db.query(TenantAssignment).filter_by(
+        room_id=world.room_a.room_id, tenant_id=world.tenant_a_id, end_date=None
+    ).one()
+    old.revoked_at = NOW - timedelta(minutes=30)
+    old.end_date = TODAY
+    new = make_user(db, "new-forecast@test.local", Role.TENANT)
+    db.add(TenantAssignment(tenant_id=new.user_id, room_id=old.room_id, start_date=TODAY))
+    db.add(
+        Forecast(
+            submeter_id=world.submeter_a.submeter_id,
+            period_start=TODAY,
+            period_end=date(2026, 12, 31),
+            status=ForecastStatus.READY,
+            generated_at=NOW,
+            visibility_from=datetime(2026, 12, 4, 16, tzinfo=timezone.utc),
+            consumption_to_date_kwh=Decimal("100"),
+            projected_kwh=Decimal("150"),
+            projected_total_lower_kwh=Decimal("140"),
+            projected_total_upper_kwh=Decimal("160"),
+            daily_average_baseline_remaining_kwh=Decimal("10"),
+            daily_average_baseline_total_kwh=Decimal("110"),
+        )
+    )
+    add_reading(db, world.submeter_a, "1234", NOW - timedelta(hours=1))
+    db.commit()
+
+    async def fake_forecast(**kwargs):
+        raise AssertionError("Previous tenant readings reached the forecast model")
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(
+            "app.services.forecasting.unit_forecast.forecast_unit_consumption",
+            fake_forecast,
+        )
+        response = client.post(
+            f"/v1/units/{old.room_id}/forecast",
+            headers=auth_header(client, new.email),
+        )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "insufficient_data"
+
+
 def test_landlord_ocr_history_preserves_extraction_and_scopes_pages(client, db, world):
     from app.models import AuditLog, User
 
@@ -349,11 +403,21 @@ def test_forecast_history_includes_old_periods_and_tied_timestamps(client, db, w
     owner = auth_header(client, "landlord.a@test.local")
     url = f"/v1/properties/{world.room_a.property_id}/rooms/{world.room_a.room_id}/history?kind=forecasts&limit=1"
     assert client.get(url, headers=owner).json()["records"] == []
-    for status in (ForecastStatus.READY, ForecastStatus.INSUFFICIENT_DATA):
-        db.add(Forecast(submeter_id=world.submeter_a.submeter_id, period_start=date(2025, 1, 1),
-                        period_end=date(2025, 1, 31), generated_at=NOW, status=status,
-                        projected_cost_low=500 if status == ForecastStatus.READY else None,
-                        projected_cost_high=700 if status == ForecastStatus.READY else None))
+    for month, status in (
+        (1, ForecastStatus.READY),
+        (2, ForecastStatus.INSUFFICIENT_DATA),
+    ):
+        db.add(
+            Forecast(
+                submeter_id=world.submeter_a.submeter_id,
+                period_start=date(2025, month, 1),
+                period_end=date(2025, month, 28 if month == 2 else 31),
+                generated_at=NOW,
+                status=status,
+                projected_cost_low=500 if status == ForecastStatus.READY else None,
+                projected_cost_high=700 if status == ForecastStatus.READY else None,
+            )
+        )
     db.commit()
     first = client.get(url, headers=owner).json()
     second = client.get(url + "&cursor=" + first["next_cursor"], headers=owner).json()
@@ -362,3 +426,219 @@ def test_forecast_history_includes_old_periods_and_tied_timestamps(client, db, w
     ready = next(r for r in records if r["status"] == "READY")
     assert ready["lower_php"] == "500.00" and ready["upper_php"] == "700.00"
     assert second["next_cursor"] is None
+
+
+def test_storing_forecast_upserts_same_submeter_period(db, world):
+    from app.services.forecasting.unit_forecast import store_forecast
+
+    store_forecast(
+        db,
+        world.submeter_a.submeter_id,
+        date(2026, 12, 1),
+        date(2026, 12, 31),
+        ForecastStatus.READY,
+        consumption_to_date_kwh=Decimal("10"),
+        projected_total_kwh=Decimal("20"),
+    )
+    store_forecast(
+        db,
+        world.submeter_a.submeter_id,
+        date(2026, 12, 1),
+        date(2026, 12, 31),
+        ForecastStatus.INSUFFICIENT_DATA,
+    )
+
+    rows = db.query(Forecast).filter_by(
+        submeter_id=world.submeter_a.submeter_id,
+        period_start=date(2026, 12, 1),
+        period_end=date(2026, 12, 31),
+    ).all()
+    assert len(rows) == 1
+    assert rows[0].status == ForecastStatus.INSUFFICIENT_DATA
+    assert rows[0].consumption_to_date_kwh is None
+    assert rows[0].projected_kwh is None
+
+
+def test_unit_month_end_forecast(client, db, world, monkeypatch):
+    world.room_a.property.latitude = Decimal("10.720200")
+    world.room_a.property.longitude = Decimal("122.562100")
+    db.commit()
+    add_reading(db, world.submeter_a, "1100", datetime(2026, 11, 30, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1102", datetime(2026, 12, 1, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1105", datetime(2026, 12, 2, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1107", datetime(2026, 12, 3, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1120", NOW)  # today's partial use is not counted yet
+
+    forecast_calls = 0
+
+    async def fake_forecast(**kwargs):
+        nonlocal forecast_calls
+        forecast_calls += 1
+        assert kwargs["future_start"] == "2026-12-05"
+        assert kwargs["future_end"] == "2026-12-31"
+        assert kwargs["readings"]["timestamp"].max() == datetime(2026, 12, 3, 2)
+        return {
+            "forecast": {
+                "total_mean": 10,
+                "total_lower": 9,
+                "total_upper": 11,
+            },
+            "baseline_forecast": {
+                "daily_mean": 2,
+                "total_mean": 8,
+            },
+            "weather_fallback_days": 11,
+        }
+
+    monkeypatch.setattr(
+        "app.services.forecasting.unit_forecast.forecast_unit_consumption",
+        fake_forecast,
+    )
+    response = client.post(
+        f"/v1/units/{world.room_a.room_id}/forecast",
+        headers=auth_header(client, "tenant.a@test.local"),
+    )
+    cached_response = client.post(
+        f"/v1/units/{world.room_a.room_id}/forecast",
+        headers=auth_header(client, "tenant.a@test.local"),
+    )
+
+    assert response.status_code == 200
+    assert cached_response.json() == response.json()
+    assert forecast_calls == 1
+    assert response.json() == {
+        "status": "ready",
+        "period_start": "2026-12-01",
+        "period_end": "2026-12-31",
+        "consumption_to_date_kwh": "7.000",
+        "projected_remaining_kwh": "10.000",
+        "projected_total_kwh": "17.000",
+        "projected_total_lower_kwh": "16.000",
+        "projected_total_upper_kwh": "18.000",
+        "daily_average_baseline_remaining_kwh": "8.000",
+        "daily_average_baseline_total_kwh": "15.000",
+        "weather_fallback_days": 11,
+    }
+
+
+def test_concurrent_forecasts_share_one_model_run(db, world, monkeypatch):
+    from app.routers.units import unit_forecast
+
+    world.room_a.property.latitude = Decimal("10.720200")
+    world.room_a.property.longitude = Decimal("122.562100")
+    add_reading(db, world.submeter_a, "1100", datetime(2026, 12, 2, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1102", datetime(2026, 12, 3, 2, tzinfo=timezone.utc))
+    tenant = db.query(User).filter_by(email="tenant.a@test.local").one()
+    forecast_calls = 0
+
+    async def fake_forecast(**_kwargs):
+        nonlocal forecast_calls
+        forecast_calls += 1
+        await asyncio.sleep(0.01)
+        return {
+            "forecast": {"total_mean": 10, "total_lower": 9, "total_upper": 11},
+            "baseline_forecast": {"total_mean": 8},
+            "weather_fallback_days": 0,
+        }
+
+    monkeypatch.setattr(
+        "app.services.forecasting.unit_forecast.forecast_unit_consumption",
+        fake_forecast,
+    )
+
+    async def concurrent_requests():
+        return await asyncio.gather(
+            unit_forecast(world.room_a.room_id, tenant, db, NOW),
+            unit_forecast(world.room_a.room_id, tenant, db, NOW),
+        )
+
+    first, second = asyncio.run(concurrent_requests())
+    assert first == second
+    assert forecast_calls == 1
+
+
+def test_unit_forecast_evaluation_reports_both_methods_for_admin(client, db, world, monkeypatch):
+    world.room_a.property.latitude = Decimal("10.720200")
+    world.room_a.property.longitude = Decimal("122.562100")
+    db.commit()
+    add_reading(db, world.submeter_a, "1100", datetime(2026, 11, 30, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1102", datetime(2026, 12, 1, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1105", datetime(2026, 12, 2, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1107", datetime(2026, 12, 3, 2, tzinfo=timezone.utc))
+    add_reading(db, world.submeter_a, "1120", NOW)
+
+    async def fake_evaluation(readings, latitude, longitude):
+        assert latitude == 10.7202
+        assert longitude == 122.5621
+        assert readings["timestamp"].max() == datetime(2026, 12, 3, 2)
+        return {
+            "training_days": 20,
+            "test_days": 5,
+            "test_start": "2026-11-29",
+            "test_end": "2026-12-03",
+            "model_mae": 1.25,
+            "model_rmse": 1.5,
+            "baseline_mae": 2.25,
+            "baseline_rmse": 2.5,
+            "wilcoxon_statistic": 1.0,
+            "wilcoxon_p_value": 0.04,
+            "significant_at_alpha": True,
+            "paired_days": 5,
+            "nonzero_error_differences": 5,
+            "median_model_minus_baseline_absolute_error": -1.0,
+        }
+
+    monkeypatch.setattr("app.routers.units.evaluate_historical_readings", fake_evaluation)
+    response = client.post(
+        f"/v1/units/{world.room_a.room_id}/evaluate-forecast",
+        headers=auth_header(client, "admin@test.local"),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "training_days": 20,
+        "test_days": 5,
+        "test_start": "2026-11-29",
+        "test_end": "2026-12-03",
+        "model_mae_kwh": 1.25,
+        "model_rmse_kwh": 1.5,
+        "baseline_mae_kwh": 2.25,
+        "baseline_rmse_kwh": 2.5,
+        "wilcoxon_statistic": 1.0,
+        "wilcoxon_p_value": 0.04,
+        "alpha": 0.05,
+        "significant_at_alpha": True,
+        "paired_days": 5,
+        "nonzero_error_differences": 5,
+        "median_model_minus_baseline_absolute_error_kwh": -1.0,
+    }
+
+
+@pytest.mark.parametrize("email", ["tenant.a@test.local", "landlord.a@test.local"])
+def test_unit_forecast_evaluation_is_admin_only(client, world, email):
+    response = client.post(
+        f"/v1/units/{world.room_a.room_id}/evaluate-forecast",
+        headers=auth_header(client, email),
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Forbidden"
+
+
+def test_unit_forecast_requires_authorized_unit(client, world):
+    response = client.post(
+        f"/v1/units/{world.room_b.room_id}/forecast",
+        headers=auth_header(client, "tenant.a@test.local"),
+    )
+    assert response.status_code == 404
+
+
+def test_unit_forecast_without_coordinates_is_insufficient(client, world):
+    response = client.post(
+        f"/v1/units/{world.room_a.room_id}/forecast",
+        headers=auth_header(client, "tenant.a@test.local"),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "insufficient_data"
+    assert response.json()["projected_total_kwh"] is None

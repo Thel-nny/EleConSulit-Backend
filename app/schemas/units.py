@@ -25,6 +25,39 @@ class ForecastOut(BaseModel):
     period_end: date | None
 
 
+class UnitConsumptionForecast(BaseModel):
+    status: Literal["ready", "insufficient_data"]
+    period_start: date
+    period_end: date
+    # Actual consumption through the end of yesterday (Manila time).
+    consumption_to_date_kwh: Decimal | None
+    projected_remaining_kwh: Decimal | None
+    projected_total_kwh: Decimal | None
+    projected_total_lower_kwh: Decimal | None
+    projected_total_upper_kwh: Decimal | None
+    daily_average_baseline_remaining_kwh: Decimal | None
+    daily_average_baseline_total_kwh: Decimal | None
+    weather_fallback_days: int
+
+
+class ForecastEvaluation(BaseModel):
+    training_days: int
+    test_days: int
+    test_start: date
+    test_end: date
+    model_mae_kwh: float
+    model_rmse_kwh: float
+    baseline_mae_kwh: float
+    baseline_rmse_kwh: float
+    wilcoxon_statistic: float
+    wilcoxon_p_value: float
+    alpha: float
+    significant_at_alpha: bool
+    paired_days: int
+    nonzero_error_differences: int
+    median_model_minus_baseline_absolute_error_kwh: float
+
+
 class UnitSummary(BaseModel):
     unit_id: uuid.UUID
     # From the latest ACCEPTED reading only; flagged/pending readings never appear here.

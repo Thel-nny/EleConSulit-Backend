@@ -7,7 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db import get_db
-from app.routers import admin, auth, bills, invites, properties, subscriptions, units
+from app.routers import admin, auth, bills, invites, ocr, properties, subscriptions, units
 from app.services.landlord_billing import overdue
 
 logger = logging.getLogger("uvicorn.error")
@@ -39,6 +39,7 @@ app.include_router(units.router)
 app.include_router(admin.router)
 app.include_router(invites.router)
 app.include_router(bills.router)
+app.include_router(ocr.router)
 
 
 @app.get("/health")

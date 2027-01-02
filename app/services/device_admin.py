@@ -9,8 +9,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, Device, MeterReading, Property, Room, Submeter, User
-from app.schemas.admin import AdminDeviceOut, DeviceIn
+from app.core.clock import as_utc
+from app.models import AuditLog, Device, DeviceAlert, MeterReading, Property, Room, Submeter, User
+from app.schemas.admin import AdminDeviceOut, AdminUnitOut, DeviceIn
+from app.services import device_health
 
 
 def new_device_key() -> tuple[str, str]:
@@ -19,7 +21,7 @@ def new_device_key() -> tuple[str, str]:
     return key, hashlib.sha256(key.encode()).hexdigest()
 
 
-def list_devices(db: Session, device_id: uuid.UUID | None = None) -> list[AdminDeviceOut]:
+def list_devices(db: Session, now: datetime, device_id: uuid.UUID | None = None) -> list[AdminDeviceOut]:
     last_upload = (
         select(MeterReading.device_id, func.max(MeterReading.received_at).label("last_upload_at"))
         .where(MeterReading.device_id.is_not(None))
@@ -36,24 +38,61 @@ def list_devices(db: Session, device_id: uuid.UUID | None = None) -> list[AdminD
     )
     if device_id is not None:
         stmt = stmt.where(Device.device_id == device_id)
-    return [
-        AdminDeviceOut(
-            id=device.device_id,
-            serial_number=device.serial_number,
-            unit_id=room.room_id if room else None,
-            unit_name=room.name if room else None,
-            property_name=prop.name if prop else None,
-            firmware_version=device.firmware_version,
-            key_revoked=device.key_revoked_at is not None,
-            last_seen_at=device.last_seen_at,
-            last_upload_at=last_upload_at,
+    rows = db.execute(stmt).all()
+    ids = [device.device_id for device, *_ in rows]
+    heartbeats = device_health.latest_heartbeats(db, ids)
+    alerts = device_health.open_alert_counts(db, ids)
+    out = []
+    for device, room, prop, last_upload_at in rows:
+        hb = heartbeats.get(device.device_id)
+        last_seen = as_utc(device.last_seen_at) if device.last_seen_at else None
+        last_upload = as_utc(last_upload_at) if last_upload_at else None
+        out.append(
+            AdminDeviceOut(
+                id=device.device_id,
+                serial_number=device.serial_number,
+                unit_id=room.room_id if room else None,
+                unit_name=room.name if room else None,
+                property_name=prop.name if prop else None,
+                firmware_version=device.firmware_version,
+                key_revoked=device.key_revoked_at is not None,
+                last_seen_at=last_seen,
+                last_upload_at=last_upload,
+                connection_state=device_health.connection_state(last_seen, last_upload, now),
+                battery_pct=hb.battery_pct if hb else None,
+                board_temp_c=hb.board_temp_c if hb else None,
+                wifi_rssi=hb.wifi_rssi if hb else None,
+                telemetry_at=as_utc(hb.received_at) if hb else None,
+                open_alerts=alerts.get(device.device_id, 0),
+            )
         )
-        for device, room, prop, last_upload_at in db.execute(stmt)
+    return out
+
+
+def list_units(db: Session) -> list[AdminUnitOut]:
+    rows = db.execute(
+        select(Room, Property, Submeter, Device)
+        .join(Property, Property.property_id == Room.property_id)
+        .outerjoin(Submeter, Submeter.room_id == Room.room_id)
+        .outerjoin(Device, Device.submeter_id == Submeter.submeter_id)
+        .order_by(Property.name, Room.name)
+    )
+    return [
+        AdminUnitOut(
+            unit_id=room.room_id,
+            unit_name=room.name,
+            property_id=prop.property_id,
+            property_name=prop.name,
+            has_submeter=submeter is not None,
+            device_id=device.device_id if device else None,
+            device_serial=device.serial_number if device else None,
+        )
+        for room, prop, submeter, device in rows
     ]
 
 
-def device_out(db: Session, device_id: uuid.UUID) -> AdminDeviceOut:
-    return list_devices(db, device_id)[0]
+def device_out(db: Session, device_id: uuid.UUID, now: datetime) -> AdminDeviceOut:
+    return list_devices(db, now, device_id)[0]
 
 
 def _conflict(detail: str) -> HTTPException:
@@ -192,6 +231,31 @@ def revoke_device_key(db: Session, admin: User, device_id: uuid.UUID, reason: st
     old = {"key_revoked": False, "pairing": _pairing(db, device.submeter_id)}
     device.key_revoked_at = now
     device.submeter_id = None
+    # A revoked device can't report recovery, so its alerts are closed here.
+    device_health.resolve_all_alerts(db, device, now, admin.user_id)
     _audit(db, admin, "device.key_revoked", device, old, {"key_revoked": True, "pairing": None}, reason)
     db.flush()
     return device
+
+
+def resolve_alert(db: Session, admin: User, alert_id: uuid.UUID, reason: str, now: datetime) -> DeviceAlert:
+    """Closes an alert by hand, e.g. after the device was fixed on site."""
+    alert = db.scalar(select(DeviceAlert).where(DeviceAlert.alert_id == alert_id).with_for_update())
+    if alert is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Alert not found")
+    if alert.resolved_at is not None:
+        raise _conflict("This alert is already resolved")
+    alert.resolved_at, alert.resolved_by = now, admin.user_id
+    db.add(
+        AuditLog(
+            user_id=admin.user_id,
+            action="device_alert.resolved",
+            entity_type="device_alert",
+            entity_id=alert.alert_id,
+            old_value={"resolved": False},
+            new_value={"resolved": True, "alert_type": alert.alert_type.value},
+            reason=reason,
+        )
+    )
+    db.flush()
+    return alert

@@ -354,7 +354,10 @@ def test_forecast_does_not_read_before_same_day_handoff(client, world, db):
         raise AssertionError("Previous tenant readings reached the forecast model")
 
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr("app.routers.units.forecast_unit_consumption", fake_forecast)
+        monkeypatch.setattr(
+            "app.services.forecasting.unit_forecast.forecast_unit_consumption",
+            fake_forecast,
+        )
         response = client.post(
             f"/v1/units/{old.room_id}/forecast",
             headers=auth_header(client, new.email),
@@ -426,9 +429,9 @@ def test_forecast_history_includes_old_periods_and_tied_timestamps(client, db, w
 
 
 def test_storing_forecast_upserts_same_submeter_period(db, world):
-    from app.routers.units import _store_forecast
+    from app.services.forecasting.unit_forecast import store_forecast
 
-    _store_forecast(
+    store_forecast(
         db,
         world.submeter_a.submeter_id,
         date(2026, 12, 1),
@@ -437,7 +440,7 @@ def test_storing_forecast_upserts_same_submeter_period(db, world):
         consumption_to_date_kwh=Decimal("10"),
         projected_total_kwh=Decimal("20"),
     )
-    _store_forecast(
+    store_forecast(
         db,
         world.submeter_a.submeter_id,
         date(2026, 12, 1),
@@ -487,7 +490,10 @@ def test_unit_month_end_forecast(client, db, world, monkeypatch):
             "weather_fallback_days": 11,
         }
 
-    monkeypatch.setattr("app.routers.units.forecast_unit_consumption", fake_forecast)
+    monkeypatch.setattr(
+        "app.services.forecasting.unit_forecast.forecast_unit_consumption",
+        fake_forecast,
+    )
     response = client.post(
         f"/v1/units/{world.room_a.room_id}/forecast",
         headers=auth_header(client, "tenant.a@test.local"),
@@ -535,7 +541,10 @@ def test_concurrent_forecasts_share_one_model_run(db, world, monkeypatch):
             "weather_fallback_days": 0,
         }
 
-    monkeypatch.setattr("app.routers.units.forecast_unit_consumption", fake_forecast)
+    monkeypatch.setattr(
+        "app.services.forecasting.unit_forecast.forecast_unit_consumption",
+        fake_forecast,
+    )
 
     async def concurrent_requests():
         return await asyncio.gather(

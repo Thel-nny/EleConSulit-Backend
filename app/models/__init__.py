@@ -4,11 +4,13 @@ from app.models.billing import (
     Bill,
     BillingPeriod,
     BillingPeriodStatus,
+    BillOverhead,
     BillStatus,
     PaymentAcknowledgment,
     PaymentProof,
     PaymentProofStatus,
 )
+
 from app.models.device import Device
 from app.models.invite import (
     EmailVerification,
@@ -31,6 +33,7 @@ from app.models.user import Role, User
 __all__ = [
     "AuditLog",
     "Bill",
+    "BillOverhead",
     "BillStatus",
     "BillingPeriod",
     "BillingPeriodStatus",

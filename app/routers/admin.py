@@ -3,7 +3,8 @@ from datetime import datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from fastapi.responses import FileResponse
+from sqlalchemy import func, select
 
 from app.core.clock import Now
 from app.core.deps import DbSession, require_role
@@ -48,6 +49,17 @@ def list_readings(
 @router.get("/readings/{reading_id}", response_model=AdminReadingDetail)
 def get_reading(reading_id: uuid.UUID, db: DbSession) -> AdminReadingDetail:
     return reading_review.get_reading_detail(db, reading_id)
+
+
+@router.get("/readings/{reading_id}/image", response_class=FileResponse)
+def get_reading_image(reading_id: uuid.UUID, db: DbSession) -> FileResponse:
+    path, media_type = reading_review.image_file(db, reading_id)
+    return FileResponse(
+        path,
+        media_type=media_type,
+        content_disposition_type="inline",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.post("/readings/{reading_id}/review", response_model=ReviewOut)

@@ -1,4 +1,4 @@
-"""Emailed or texted 6-digit codes (sign-up, password reset, recovery mobile) and tenant requests to join a room."""
+"""Emailed or texted 6-digit codes (sign-up, password reset, recovery mobile, admin sign-in) and tenant requests to join a room."""
 
 import enum
 import uuid
@@ -53,6 +53,15 @@ class MobileVerification(EmailCodeColumns, Base):
 
     verification_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     mobile: Mapped[str] = mapped_column(String(16))
+
+
+class AdminLoginCode(EmailCodeColumns, Base):
+    """Second factor for administrators: code emailed after the password is accepted.
+    Admin data needs a token made after this code is checked."""
+
+    __tablename__ = "admin_login_codes"
+
+    code_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
 
 
 class JoinRequestStatus(str, enum.Enum):

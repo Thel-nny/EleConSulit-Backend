@@ -6,7 +6,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core.clock import as_utc
-from app.core.security import decode_access_token, issued_before
+from app.core.security import TokenClaims, decode_access_token, issued_before
 from app.db import get_db
 from app.models import Role, User
 
@@ -23,15 +23,21 @@ def _unauthorized() -> HTTPException:
     )
 
 
-def get_current_user(
-    db: DbSession,
+def get_token_claims(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-) -> User:
+) -> TokenClaims:
     if credentials is None:
         raise _unauthorized()
     claims = decode_access_token(credentials.credentials)
     if claims is None:
         raise _unauthorized()
+    return claims
+
+
+Claims = Annotated[TokenClaims, Depends(get_token_claims)]
+
+
+def get_current_user(db: DbSession, claims: Claims) -> User:
     # The role is always read from the database, never from the token or the app.
     user = db.get(User, claims.user_id)
     if user is None or not user.is_active:
@@ -46,14 +52,20 @@ def get_current_user(
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
 
-def get_verified_user(user: CurrentUser) -> User:
-    """Like CurrentUser, but also requires a verified email (403 otherwise).
+SECOND_FACTOR_REQUIRED = "Two-factor verification required"
 
-    Use for every endpoint that returns real data. /v1/me and the verify-email
-    endpoints stay on CurrentUser, or an unverified user could never verify.
+
+def get_verified_user(user: CurrentUser, claims: Claims) -> User:
+    """Like CurrentUser, but also requires a verified email (403 otherwise), and for
+    administrators a token made after their emailed sign-in code was checked.
+
+    Use for every endpoint that returns real data. /v1/me, the verify-email endpoints
+    and the admin code endpoints stay on CurrentUser, or nobody could get verified.
     """
     if user.email_verified_at is None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Email not verified")
+    if user.role == Role.ADMIN and not claims.second_factor:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=SECOND_FACTOR_REQUIRED)
     return user
 
 

@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.clock import as_utc
 from app.core.codes import generate_email_code, hash_code, verify_code
 from app.core.security import hash_password
-from app.models import EmailVerification, MobileVerification, PasswordReset, Role, User
+from app.models import AdminLoginCode, EmailVerification, MobileVerification, PasswordReset, Role, User
 
 EMAIL_CODE_TTL = timedelta(minutes=15)
 MAX_EMAIL_CODE_ATTEMPTS = 5
@@ -87,7 +87,7 @@ def create_account(
 # One set of rules for both kinds (sign-up verification and password reset), each in
 # its own table so asking for one kind never cancels the other.
 
-CodeTable = type[EmailVerification] | type[PasswordReset] | type[MobileVerification]
+CodeTable = type[EmailVerification] | type[PasswordReset] | type[MobileVerification] | type[AdminLoginCode]
 
 
 class CodeCheck(enum.Enum):
@@ -189,6 +189,61 @@ def verification_email(user: User, code: str) -> tuple[str, str, str]:
         f"If you did not sign up for EleConSulit, you can ignore this email."
     )
     return user.email, "Your EleConSulit code", body
+
+
+# ---- Admin sign-in: second factor -------------------------------------------------------
+
+
+def issue_admin_code(db: Session, user: User, now: datetime) -> str:
+    return _issue_code(db, AdminLoginCode, user, now)
+
+
+def admin_code_wait(db: Session, user: User, now: datetime) -> int:
+    """The one-minute wait applies only while an unused code is pending, so signing in
+    again after a successful sign-in sends a new code at once."""
+    pending = db.scalar(
+        select(AdminLoginCode.code_id).where(
+            AdminLoginCode.user_id == user.user_id,
+            AdminLoginCode.used_at.is_(None),
+            AdminLoginCode.expires_at > now,
+        )
+    )
+    return _resend_wait(db, AdminLoginCode, user, now) if pending else 0
+
+
+# 5 guesses per code, so at most 100 guesses a day even with the admin password.
+MAX_ADMIN_CODES_PER_DAY = 20
+
+
+def admin_code_day_wait(db: Session, user: User, now: datetime) -> int:
+    """Seconds until another admin code may be sent today (0 = under the daily limit)."""
+    sent = db.scalars(
+        select(AdminLoginCode.created_at)
+        .where(AdminLoginCode.user_id == user.user_id, AdminLoginCode.created_at > now - timedelta(days=1))
+        .order_by(AdminLoginCode.created_at)
+    ).all()
+    if len(sent) < MAX_ADMIN_CODES_PER_DAY:
+        return 0
+    # Opens up again when the oldest code that counts toward the limit is a day old.
+    frees_up = as_utc(sent[len(sent) - MAX_ADMIN_CODES_PER_DAY]) + timedelta(days=1)
+    return max(1, int((frees_up - now).total_seconds()) + 1)
+
+
+def check_admin_code(db: Session, user: User, code: str, now: datetime) -> CodeCheck:
+    return _check_code(db, AdminLoginCode, user, code, now)
+
+
+def admin_code_email(user: User, code: str) -> tuple[str, str, str]:
+    """(to, subject, body) for send_email."""
+    minutes = int(EMAIL_CODE_TTL.total_seconds() // 60)
+    body = (
+        f"Hi {user.first_name},\n\n"
+        f"Your EleConSulit admin sign-in code is:\n\n"
+        f"    {code}\n\n"
+        f"Type this code on the admin site. It expires in {minutes} minutes.\n\n"
+        f"If you did not just sign in, someone may know your password: change it now."
+    )
+    return user.email, "Your EleConSulit admin sign-in code", body
 
 
 # ---- Forgot password ---------------------------------------------------------------------

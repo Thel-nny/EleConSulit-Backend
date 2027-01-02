@@ -7,7 +7,7 @@ from app.core import sms
 from app.core.clock import Now
 from app.core.deps import CurrentUser, DbSession, VerifiedUser
 from app.core.security import create_access_token, verify_password
-from app.models import Role, User
+from app.models import AuditLog, Role, User
 from app.schemas.auth import (
     ForgotPasswordRequest,
     LoginRequest,
@@ -24,11 +24,16 @@ from app.services.accounts import (
     MAX_MOBILE_CODES_PER_DAY,
     MAX_TEXTS_PER_NUMBER_PER_DAY,
     CodeCheck,
+    admin_code_day_wait,
+    admin_code_email,
+    admin_code_wait,
     cancel_mobile_codes,
+    check_admin_code,
     check_email_code,
     check_mobile_code,
     check_reset_code,
     create_account,
+    issue_admin_code,
     issue_email_code,
     issue_mobile_code,
     issue_reset_code,
@@ -203,6 +208,62 @@ def resend_verification(
     db.commit()
     background.add_task(mailer.send_email, *verification_email(user, code))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _require_admin(user: User) -> None:
+    """The admin code endpoints are on CurrentUser (the token has no second factor yet)."""
+    if user.role != Role.ADMIN:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only administrators use sign-in codes")
+    if user.email_verified_at is None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Email not verified")
+
+
+@router.post("/auth/admin/send-code", status_code=status.HTTP_204_NO_CONTENT)
+def send_admin_code(
+    user: CurrentUser, db: DbSession, now: Now, background: BackgroundTasks
+) -> Response:
+    """Emails an administrator the sign-in code that completes their login."""
+    _require_admin(user)
+    wait = admin_code_wait(db, user, now)
+    if wait > 0:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"Please wait {wait} seconds before asking for a new code",
+            headers={"Retry-After": str(wait)},
+        )
+    day_wait = admin_code_day_wait(db, user, now)
+    if day_wait > 0:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many sign-in codes today. Please try again later",
+            headers={"Retry-After": str(day_wait)},
+        )
+    code = issue_admin_code(db, user, now)
+    db.commit()
+    background.add_task(mailer.send_email, *admin_code_email(user, code))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/auth/admin/verify-code", response_model=TokenResponse)
+def verify_admin_code(body: VerifyCodeRequest, user: CurrentUser, db: DbSession, now: Now) -> TokenResponse:
+    """Checks the emailed code and returns a token that opens administrator data."""
+    _require_admin(user)
+    result = check_admin_code(db, user, body.code, now)
+    db.add(
+        AuditLog(
+            user_id=user.user_id,
+            action="admin.second_factor_verified" if result is CodeCheck.OK else "admin.second_factor_failed",
+            entity_type="user",
+            entity_id=user.user_id,
+            new_value={"result": result.value},
+            created_at=now,
+        )
+    )
+    db.commit()  # saves the attempt count and the log even when the code is wrong
+
+    if result is not CodeCheck.OK:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, CODE_MESSAGES[result])
+    return TokenResponse(access_token=create_access_token(user.user_id, second_factor=True))
 
 
 def _recovery_user(db: DbSession, body: ForgotPasswordRequest | ResetPasswordRequest) -> User | None:

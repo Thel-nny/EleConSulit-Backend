@@ -207,3 +207,21 @@ def test_landlords_and_tenants_are_denied(client: TestClient, rooms: dict[str, R
     assert client.post(url, json=body).status_code == 401
     for email in ("landlord@test.local", "tenant@test.local"):
         assert client.post(url, headers=auth_header(client, email), json=body).status_code == 403
+
+
+def test_units_show_submeter_and_paired_device(client: TestClient, rooms: dict[str, Room]):
+    device = register(client)
+    post(client, f"/{device['id']}/bind", unit_id=str(rooms["Room 1"].room_id))
+    res = client.get("/v1/admin/units", headers=auth_header(client, ADMIN))
+    assert res.status_code == 200
+    units = {u["unit_name"]: u for u in res.json()}
+    assert list(units) == ["Room 1", "Room 2", "Room 3"]
+    assert units["Room 1"]["device_serial"] == "ESP-0001"
+    assert units["Room 2"]["has_submeter"] is True and units["Room 2"]["device_id"] is None
+    assert units["Room 3"]["has_submeter"] is False
+    assert units["Room 1"]["property_name"] == "Demo House"
+
+
+def test_units_are_admin_only(client: TestClient, rooms: dict[str, Room]):
+    assert client.get("/v1/admin/units").status_code == 401
+    assert client.get("/v1/admin/units", headers=auth_header(client, "landlord@test.local")).status_code == 403

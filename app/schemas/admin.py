@@ -98,8 +98,15 @@ class AdminDeviceOut(BaseModel):
     property_name: str | None
     firmware_version: str | None
     key_revoked: bool
-    last_seen_at: datetime | None
+    last_seen_at: datetime | None  # last heartbeat or upload
     last_upload_at: datetime | None  # received_at of its newest reading
+    connection_state: Literal["ONLINE", "MISSING_UPLOADS", "OFFLINE"]
+    # From the newest heartbeat only; null when the device has not reported it.
+    battery_pct: int | None
+    board_temp_c: Decimal | None
+    wifi_rssi: int | None
+    telemetry_at: datetime | None  # when that heartbeat was received
+    open_alerts: int
 
 
 class DeviceIn(BaseModel):
@@ -134,3 +141,57 @@ class DeviceReasonIn(BaseModel):
         if not value:
             raise ValueError("Enter a reason")
         return value
+
+
+class AlertOut(BaseModel):
+    id: uuid.UUID
+    alert_type: str
+    severity: str
+    message: str
+    details: dict[str, Any] | None
+    device_id: uuid.UUID
+    device_serial: str
+    # Where the device was installed when the alert opened; null if it was unpaired.
+    unit_id: uuid.UUID | None
+    unit_name: str | None
+    property_id: uuid.UUID | None
+    property_name: str | None
+    opened_at: datetime
+    resolved_at: datetime | None
+    resolved_by_email: str | None  # null when resolved by the system
+
+
+class HeartbeatOut(BaseModel):
+    received_at: datetime
+    reported_at: datetime | None
+    battery_pct: int | None
+    board_temp_c: Decimal | None
+    wifi_rssi: int | None
+    firmware_version: str | None
+
+
+class UploadReceipt(BaseModel):
+    reading_id: uuid.UUID
+    captured_at: datetime
+    received_at: datetime
+    status: str
+
+
+class AlertDetail(AlertOut):
+    device: AdminDeviceOut  # the device as it is now
+    heartbeats: list[HeartbeatOut]  # newest first, up to 12
+    last_upload: UploadReceipt | None  # null when the device never uploaded
+    # "stale" after 60 minutes, "none" when nothing was ever received.
+    telemetry_status: Literal["fresh", "stale", "none"]
+    upload_status: Literal["fresh", "stale", "none"]
+    missing_values: list[str]  # telemetry fields the newest heartbeat did not include
+
+
+class AdminUnitOut(BaseModel):
+    unit_id: uuid.UUID
+    unit_name: str
+    property_id: uuid.UUID
+    property_name: str
+    has_submeter: bool  # a device can only be paired with a unit that has one
+    device_id: uuid.UUID | None  # the device paired with it, if any
+    device_serial: str | None

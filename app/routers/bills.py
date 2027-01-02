@@ -6,15 +6,35 @@ not give them access to tenants' bills or payment proof.
 
 import uuid
 from typing import Literal, cast
+from decimal import Decimal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse, Response
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.clock import Now, as_utc, manila_today
 from app.core.deps import DbSession, VerifiedUser, require_role
-from app.models import AuditLog, Bill, BillingPeriod, BillStatus, PaymentProof, Role, Room, TenantAssignment, User
+from app.models import (
+    AuditLog,
+    Bill,
+    BillingPeriod,
+    BillStatus,
+    PaymentAcknowledgment,
+    PaymentProof,
+    PaymentProofStatus,
+    Property,
+    Role,
+    Room,
+    TenantAssignment,
+    User,
+)
 from app.schemas.bills import (
+    BillOut,
+    PaymentAcknowledgmentOut,
+    PaymentProofApprovalIn,
+    PaymentProofLink,
+    PaymentProofOut,
     BillOut,
     BillOverheadOut,
     BillRevisionIn,
@@ -23,6 +43,7 @@ from app.schemas.bills import (
     PaymentProofOut,
     ReceiptOut,
 )
+from app.services import payment_acknowledgments, payment_proofs as proofs
 from app.services.access import bill_access_filter, get_bill_for_user
 from app.services.landlord_billing import bill_export, bill_issuing, bill_revision, overdue
 from app.services.landlord_billing import payment_proofs as proofs
@@ -33,6 +54,7 @@ router = APIRouter(prefix="/v1", tags=["bills"])
 BillUser = Depends(require_role(Role.TENANT, Role.LANDLORD))
 
 PROOF_NOT_FOUND = "Payment proof not found"
+ACKNOWLEDGMENT_NOT_FOUND = "Payment acknowledgment not found"
 
 
 def _bill_out(db: DbSession, bill: Bill) -> BillOut:
@@ -76,6 +98,7 @@ def _proof_out(proof: PaymentProof) -> PaymentProofOut:
     return PaymentProofOut(
         id=proof.proof_id,
         bill_id=proof.bill_id,
+        status=proof.status,
         content_type=proof.content_type,
         size_bytes=proof.size_bytes,
         uploaded_at=as_utc(proof.created_at),
@@ -105,6 +128,31 @@ def _audit(db: DbSession, user: User, action: str, proof: PaymentProof) -> None:
             entity_type="payment_proof",
             entity_id=proof.proof_id,
             new_value={"bill_id": str(proof.bill_id)},
+        )
+    )
+
+
+def _acknowledgment_out(acknowledgment: PaymentAcknowledgment) -> PaymentAcknowledgmentOut:
+    return PaymentAcknowledgmentOut(
+        id=acknowledgment.acknowledgment_id,
+        bill_id=acknowledgment.bill_id,
+        amount=acknowledgment.amount,
+        payment_date=acknowledgment.payment_date,
+        payer_name=acknowledgment.payer_name,
+        payee_name=acknowledgment.payee_name,
+        issued_at=as_utc(acknowledgment.issued_at),
+    )
+
+
+def _review_audit(db: DbSession, user: User, action: str, proof: PaymentProof) -> None:
+    db.add(
+        AuditLog(
+            user_id=user.user_id,
+            action=action,
+            entity_type="payment_proof",
+            entity_id=proof.proof_id,
+            old_value={"status": PaymentProofStatus.PENDING.value},
+            new_value={"bill_id": str(proof.bill_id), "status": proof.status.value},
         )
     )
 
@@ -207,8 +255,11 @@ async def upload_payment_proof(
     user: User = Depends(require_role(Role.TENANT)),
 ) -> PaymentProofOut:
     """The tenant uploads a photo or PDF of their payment for a sent bill."""
-    bill = get_bill_for_user(db, user, bill_id, manila_today(now))
+    get_bill_for_user(db, user, bill_id, manila_today(now))
     _require_latest(db, bill)
+    bill = db.scalar(select(Bill).where(Bill.bill_id == bill_id).with_for_update())
+    if bill is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Bill not found")
     if bill.status not in (BillStatus.SENT, BillStatus.REVISED, BillStatus.OVERDUE):
         raise HTTPException(status.HTTP_409_CONFLICT, "Payment proof can only be added to an unpaid bill")
     count = db.scalar(select(func.count()).select_from(PaymentProof).where(PaymentProof.bill_id == bill_id))
@@ -330,4 +381,140 @@ def payment_proof_file(
         filename=f"payment-proof{path.suffix}",
         content_disposition_type="inline",
         headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.post(
+    "/payment-proofs/{proof_id}/approve",
+    response_model=PaymentAcknowledgmentOut,
+)
+def approve_payment_proof(
+    proof_id: uuid.UUID,
+    body: PaymentProofApprovalIn,
+    db: DbSession,
+    now: Now,
+    user: User = Depends(require_role(Role.LANDLORD)),
+) -> PaymentAcknowledgmentOut:
+    """Approve a submitted proof, mark its bill paid, and issue one stable acknowledgment."""
+    _get_proof_for_user(db, user, proof_id, now)
+    proof = db.scalar(
+        select(PaymentProof).where(PaymentProof.proof_id == proof_id).with_for_update()
+    )
+    if proof is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, PROOF_NOT_FOUND)
+
+    bill = db.scalar(select(Bill).where(Bill.bill_id == proof.bill_id).with_for_update())
+    if bill is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Bill not found")
+
+    if bill.status == BillStatus.PAID:
+        existing = db.scalar(
+            select(PaymentAcknowledgment).where(PaymentAcknowledgment.bill_id == bill.bill_id)
+        )
+        if existing is not None and existing.proof_id == proof.proof_id:
+            return _acknowledgment_out(existing)
+        raise HTTPException(status.HTTP_409_CONFLICT, "This bill has already been paid")
+    if bill.status != BillStatus.SENT:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Payment proof can only be approved for an unpaid bill")
+    if proof.status != PaymentProofStatus.PENDING:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This payment proof has already been reviewed")
+
+    assignment = db.get(TenantAssignment, bill.assignment_id)
+    room = db.get(Room, assignment.room_id) if assignment is not None else None
+    property_ = db.get(Property, room.property_id) if room is not None else None
+    payer = db.get(User, assignment.tenant_id) if assignment is not None else None
+    payee = db.get(User, property_.landlord_id) if property_ is not None else None
+    if payer is None or payee is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "The bill payer or payee could not be determined")
+
+    issued_at = as_utc(now)
+    proof.status = PaymentProofStatus.APPROVED
+    proof.reviewed_by = user.user_id
+    proof.reviewed_at = issued_at
+    proof.payment_date = body.payment_date
+    bill.status = BillStatus.PAID
+    acknowledgment = PaymentAcknowledgment(
+        acknowledgment_id=uuid.uuid4(),
+        bill_id=bill.bill_id,
+        proof_id=proof.proof_id,
+        amount=Decimal(bill.total_amount),
+        payment_date=body.payment_date,
+        payer_name=payer.display_name,
+        payee_name=payee.display_name,
+        issued_at=issued_at,
+        disclaimer=payment_acknowledgments.DISCLAIMER,
+    )
+    db.add(acknowledgment)
+    _review_audit(db, user, "payment_proof.approved", proof)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(PaymentAcknowledgment).where(PaymentAcknowledgment.bill_id == bill.bill_id)
+        )
+        if existing is not None and existing.proof_id == proof.proof_id:
+            return _acknowledgment_out(existing)
+        if existing is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "This bill has already been paid")
+        raise
+    return _acknowledgment_out(acknowledgment)
+
+
+@router.post(
+    "/payment-proofs/{proof_id}/reject",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def reject_payment_proof(
+    proof_id: uuid.UUID,
+    db: DbSession,
+    now: Now,
+    user: User = Depends(require_role(Role.LANDLORD)),
+) -> Response:
+    """Reject a submitted proof. A rejected proof never issues an acknowledgment."""
+    _get_proof_for_user(db, user, proof_id, now)
+    proof = db.scalar(
+        select(PaymentProof).where(PaymentProof.proof_id == proof_id).with_for_update()
+    )
+    if proof is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, PROOF_NOT_FOUND)
+    bill = db.scalar(select(Bill).where(Bill.bill_id == proof.bill_id).with_for_update())
+    if bill is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Bill not found")
+
+    if proof.status == PaymentProofStatus.REJECTED:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    if bill.status != BillStatus.SENT or proof.status != PaymentProofStatus.PENDING:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This payment proof can no longer be rejected")
+
+    proof.status = PaymentProofStatus.REJECTED
+    proof.reviewed_by = user.user_id
+    proof.reviewed_at = as_utc(now)
+    _review_audit(db, user, "payment_proof.rejected", proof)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/bills/{bill_id}/acknowledgment", response_class=Response)
+def download_payment_acknowledgment(
+    bill_id: uuid.UUID,
+    db: DbSession,
+    now: Now,
+    user: User = Depends(require_role(Role.TENANT)),
+) -> Response:
+    """Download the acknowledgment snapshot for the tenant's approved payment."""
+    bill = get_bill_for_user(db, user, bill_id, manila_today(now))
+    acknowledgment = db.scalar(
+        select(PaymentAcknowledgment).where(PaymentAcknowledgment.bill_id == bill.bill_id)
+    )
+    if bill.status != BillStatus.PAID or acknowledgment is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, ACKNOWLEDGMENT_NOT_FOUND)
+    return Response(
+        content=payment_acknowledgments.render(acknowledgment),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="payment-acknowledgment-{bill.bill_id}.pdf"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
     )

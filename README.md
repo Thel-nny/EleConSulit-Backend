@@ -7,7 +7,7 @@ This repository contains:
 - the **FastAPI** server used by the mobile app, the admin web interface, and the ESP32-S3-CAM devices
 - the **database models and migrations** (SQLAlchemy + Alembic) for PostgreSQL / Neon
 - accounts and security: sign-in, sign-up with emailed codes, password reset by email or SMS, role-based access
-- room join codes (QR), tenant join requests, readings, summaries, bills, and private payment proofs
+- room join codes (QR), tenant join requests, readings, summaries, bills, and private payment proofs with landlord review and downloadable non-BIR payment acknowledgments
 - meter-display detection and OCR pipeline (RF-DETR, OpenCV, and PaddleOCR)
 - planned: **forecasting** (Bayesian degree-day regression) and scheduled billing jobs
 
@@ -172,7 +172,7 @@ They are read by `app/core/config.py`. **Required** ones have no default: the AP
 | `SMS_SENDER_NAME`             | _(empty)_                            | A sender name approved in your Semaphore account; empty uses Semaphore's default                                                                                            |
 | `UPLOAD_DIR`                  | `uploads`                            | Folder for uploaded files (payment proofs). Never served publicly. Docker uses `/app/uploads`.                                                                              |
 | `OCR_CONFIDENCE_THRESHOLD`    | `60`                                 | Readings below this OCR confidence (0–100) are flagged for review                                                                                                           |
-| `BILLING_OVERDUE_OFFSET_DAYS` | _(unset)_ | Nonnegative days after the due date. Leave unset until approved to disable automatic overdue transitions. Zero marks unpaid bills overdue the next Manila day. |
+| `BILLING_OVERDUE_OFFSET_DAYS` | _(unset)_                            | Nonnegative days after the due date. Leave unset until approved to disable automatic overdue transitions. Zero marks unpaid bills overdue the next Manila day.              |
 | `READING_STALE_AFTER_MINUTES` | `180`                                | After this long, the latest accepted reading is shown as "stale"                                                                                                            |
 | `CDD_REFERENCE_TEMP_C`        | `24`                                 | Reference temperature for cooling degree days (forecast)                                                                                                                    |
 | `WEATHER_OFFLINE`             | `false`                              | `true` skips Open-Meteo weather calls (work offline)                                                                                                                        |
@@ -224,23 +224,23 @@ With Docker only (no `.venv`), prefix any of them with `docker compose exec api`
 
 ## Tech Stack
 
-| Area               | Tool                                               |
-| ------------------ | -------------------------------------------------- |
-| Language           | Python 3.12                                        |
-| Web framework      | FastAPI + Uvicorn                                  |
-| Database           | PostgreSQL 16 (local, Docker) / Neon (hosted)      |
-| ORM and migrations | SQLAlchemy 2 + Alembic                             |
-| Settings           | pydantic-settings (reads `.env`)                   |
-| Auth               | JWT (PyJWT) + bcrypt password hashing              |
-| Email / SMS codes  | SMTP (e.g. Gmail) / Semaphore                      |
+| Area               | Tool                                                  |
+| ------------------ | ----------------------------------------------------- |
+| Language           | Python 3.12                                           |
+| Web framework      | FastAPI + Uvicorn                                     |
+| Database           | PostgreSQL 16 (local, Docker) / Neon (hosted)         |
+| ORM and migrations | SQLAlchemy 2 + Alembic                                |
+| Settings           | pydantic-settings (reads `.env`)                      |
+| Auth               | JWT (PyJWT) + bcrypt password hashing                 |
+| Email / SMS codes  | SMTP (e.g. Gmail) / Semaphore                         |
 | OCR                | RF-DETR (meter-display detection), OpenCV + PaddleOCR |
-| Forecasting        | NumPy, Bayesian degree-day regression              |
-| Weather data       | Open-Meteo API (via httpx)                         |
-| Scheduled jobs     | APScheduler (cutoff billing, daily notifications)  |
-| Tests              | pytest                                             |
-| Containers         | Docker + Docker Compose                            |
-| Hosting            | Render (API), Neon (database)                      |
-| Firmware           | Arduino framework + PlatformIO                     |
+| Forecasting        | NumPy, Bayesian degree-day regression                 |
+| Weather data       | Open-Meteo API (via httpx)                            |
+| Scheduled jobs     | APScheduler (cutoff billing, daily notifications)     |
+| Tests              | pytest                                                |
+| Containers         | Docker + Docker Compose                               |
+| Hosting            | Render (API), Neon (database)                         |
+| Firmware           | Arduino framework + PlatformIO                        |
 
 ---
 

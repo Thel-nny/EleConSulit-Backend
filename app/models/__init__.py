@@ -6,8 +6,11 @@ from app.models.billing import (
     BillingPeriodStatus,
     BillOverhead,
     BillStatus,
+    PaymentAcknowledgment,
     PaymentProof,
+    PaymentProofStatus,
 )
+
 from app.models.device import AlertSeverity, AlertType, Device, DeviceAlert, DeviceHeartbeat
 from app.models.invite import (
     EmailVerification,
@@ -47,8 +50,10 @@ __all__ = [
     "MeterReading",
     "MeterType",
     "MobileVerification",
+    "PaymentAcknowledgment",
     "PasswordReset",
     "PaymentProof",
+    "PaymentProofStatus",
     "Property",
     "ReadingSource",
     "ReadingStatus",

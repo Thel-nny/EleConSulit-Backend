@@ -5,6 +5,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
+from app.models.billing import PaymentProofStatus
+
 # Amounts are sent as JSON strings ("1234.50"), never floats.
 
 MAX_OVERHEADS = 5 #list of overheads per bill
@@ -129,6 +131,7 @@ class ReceiptOut(BaseModel):
 class PaymentProofOut(BaseModel):
     id: uuid.UUID
     bill_id: uuid.UUID
+    status: PaymentProofStatus
     content_type: str
     size_bytes: int
     uploaded_at: datetime
@@ -169,3 +172,17 @@ class PaymentProofLink(BaseModel):
     # <Image> or a browser can open it), only until expires_at, only for this user.
     url: str
     expires_at: datetime
+
+
+class PaymentProofApprovalIn(BaseModel):
+    payment_date: date
+
+
+class PaymentAcknowledgmentOut(BaseModel):
+    id: uuid.UUID
+    bill_id: uuid.UUID
+    amount: Decimal
+    payment_date: date
+    payer_name: str
+    payee_name: str
+    issued_at: datetime
